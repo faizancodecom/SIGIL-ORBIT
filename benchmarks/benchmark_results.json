@@ -1,0 +1,171 @@
+{
+  "symbol_recognition": {
+    "clean": {
+      "correct": 16,
+      "total": 16,
+      "accuracy": 1.0,
+      "mean_confidence": 0.231
+    },
+    "blur_0.8": {
+      "correct": 16,
+      "total": 16,
+      "accuracy": 1.0,
+      "mean_confidence": 0.198
+    },
+    "blur_1.4_contrast": {
+      "correct": 13,
+      "total": 16,
+      "accuracy": 0.8125,
+      "mean_confidence": 0.147
+    },
+    "photocopy": {
+      "correct": 15,
+      "total": 16,
+      "accuracy": 0.9375,
+      "mean_confidence": 0.182
+    }
+  },
+  "profiles": {
+    "COMPACT": {
+      "glyph_px": 18,
+      "dpi": 203,
+      "min_print_mm": 2.3,
+      "redundancy_pct": 0.25,
+      "header_copies": 3,
+      "grid": "80x80",
+      "page_px": "1512x1512",
+      "encode_s": 0.086,
+      "decode_s": 0.732,
+      "roundtrip_ok": true,
+      "measured_capacity_bytes": 2029,
+      "distortions": {
+        "COMPACT/digital": {
+          "decoded": true,
+          "seconds": 0.755
+        },
+        "COMPACT/print_203dpi_minfilter": {
+          "decoded": false,
+          "seconds": 34.148
+        },
+        "COMPACT/jpeg_q70": {
+          "decoded": true,
+          "seconds": 0.873
+        },
+        "COMPACT/downscale_1200": {
+          "decoded": true,
+          "seconds": 0.692
+        },
+        "COMPACT/rotated_8deg": {
+          "decoded": false,
+          "seconds": 35.142
+        },
+        "COMPACT/blur_then_jpeg": {
+          "decoded": true,
+          "seconds": 0.983
+        },
+        "COMPACT/corner_occlusion": {
+          "decoded": true,
+          "seconds": 0.781
+        },
+        "COMPACT/scratch": {
+          "decoded": true,
+          "seconds": 0.769
+        }
+      }
+    },
+    "STANDARD": {
+      "glyph_px": 27,
+      "dpi": 203,
+      "min_print_mm": 3.4,
+      "redundancy_pct": 0.35,
+      "header_copies": 5,
+      "grid": "80x80",
+      "page_px": "2322x2322",
+      "encode_s": 0.137,
+      "decode_s": 0.465,
+      "roundtrip_ok": true,
+      "measured_capacity_bytes": 2029,
+      "distortions": {
+        "STANDARD/digital": {
+          "decoded": true,
+          "seconds": 0.532
+        },
+        "STANDARD/print_203dpi_minfilter": {
+          "decoded": false,
+          "seconds": 37.203
+        },
+        "STANDARD/jpeg_q70": {
+          "decoded": true,
+          "seconds": 0.757
+        },
+        "STANDARD/downscale_1200": {
+          "decoded": true,
+          "seconds": 0.47
+        },
+        "STANDARD/rotated_8deg": {
+          "decoded": false,
+          "seconds": 39.144
+        },
+        "STANDARD/blur_then_jpeg": {
+          "decoded": true,
+          "seconds": 1.041
+        },
+        "STANDARD/corner_occlusion": {
+          "decoded": true,
+          "seconds": 0.56
+        },
+        "STANDARD/scratch": {
+          "decoded": true,
+          "seconds": 0.56
+        }
+      }
+    },
+    "HIGH_RELIABILITY": {
+      "glyph_px": 45,
+      "dpi": 203,
+      "min_print_mm": 5.6,
+      "redundancy_pct": 0.55,
+      "header_copies": 6,
+      "grid": "88x88",
+      "page_px": "4320x4320",
+      "encode_s": 0.362,
+      "decode_s": 2.314,
+      "roundtrip_ok": true,
+      "measured_capacity_bytes": 2029,
+      "distortions": {
+        "HIGH_RELIABILITY/digital": {
+          "decoded": true,
+          "seconds": 2.409
+        },
+        "HIGH_RELIABILITY/print_203dpi_minfilter": {
+          "decoded": true,
+          "seconds": 3.753
+        },
+        "HIGH_RELIABILITY/jpeg_q70": {
+          "decoded": true,
+          "seconds": 3.107
+        },
+        "HIGH_RELIABILITY/downscale_1200": {
+          "decoded": true,
+          "seconds": 1.338
+        },
+        "HIGH_RELIABILITY/rotated_8deg": {
+          "decoded": false,
+          "seconds": 43.297
+        },
+        "HIGH_RELIABILITY/blur_then_jpeg": {
+          "decoded": true,
+          "seconds": 3.777
+        },
+        "HIGH_RELIABILITY/corner_occlusion": {
+          "decoded": true,
+          "seconds": 2.428
+        },
+        "HIGH_RELIABILITY/scratch": {
+          "decoded": true,
+          "seconds": 2.543
+        }
+      }
+    }
+  }
+}
