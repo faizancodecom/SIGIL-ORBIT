@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sigil-orbit"
+version = "4.0.0"
+description = "SIGIL 4.0 — Compact high-density optical code with up to 3x QR density and soft-erasure Reed-Solomon"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+authors = [{ name = "Faizan (FAIZAN DEV)" }]
+keywords = ["barcode", "data-code", "printable", "reed-solomon", "offline", "qr-alternative"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Topic :: Multimedia :: Graphics",
+]
+dependencies = [
+  "numpy>=1.24",
+  "Pillow>=10.0",
+  "scipy>=1.10",
+]
+
+[project.scripts]
+sigil-orbit = "sigil_code:main"
+
+[tool.setuptools]
+py-modules = ["sigil_code", "sigil_symbols"]

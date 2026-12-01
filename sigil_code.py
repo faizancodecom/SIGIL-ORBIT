@@ -1,27 +1,33 @@
 #!/usr/bin/env python3
 """
-SIGIL-ORBIT — one-page printable visual data encoding.
+SIGIL 4.0 (SIGIL-NEXUS) — Compact High-Density Printable & Camera-Scannable Code.
 
 Created by Faizan (FAIZAN DEV).
 
-Default physical layer: bold 1-bit square-module GRID (6 px modules, 4 corner
-calibration markers, 5x repeated CRC header). Optional layer: a 16-symbol
-visual alphabet (4 bits/glyph) implemented in glyph_symbols.py.
-
-Pipeline: media pre-compression -> framed/CRC container -> zlib/LZMA ->
-chunking -> Cauchy GF(2^8) Reed-Solomon + coprime interleaving -> symbols ->
-ONE printable black-and-white page. Decoding reverses it and refuses to guess
-damaged data: CRC failures become erasures, RS reconstructs them, SHA-256
-verifies the original file.
-
-Developer API: encode_bytes(), encode_file(), decode_image(), decode_inputs().
+Architecture:
+  * Three optical modes on one unified grid (N x N modules, N >= 20):
+      - chroma4 (default): 4-color Sigil tiles, 2 bits/module (2x QR density)
+      - chroma8:           8-color Sigil tiles, 3 bits/module (3x QR density)
+      - mono:              1-bit B&W connected Sigil lattice (print/photocopy safe)
+  * True GF(2^8) Error-and-Erasure Reed-Solomon (Berlekamp-Massey + Forney)
+    with soft-confidence erasure flagging and coprime byte interleaving across
+    the entire grid — zero inner per-chunk CRC waste.
+  * Compact 64-bit (8-byte) binary B&W metadata header with 24-bit CRC (2x or 4x
+    copies), carrying mode, compression, data type, N, byte length, ECC tier.
+  * Smart container + raw-deflate / raw-LZMA2 + AVIF/WebP image + FFmpeg MP4
+    compression so photos, HTML, JSON, and short video+audio fit on ONE crisp code.
+  * Adaptive pixel sizing (~260-900 px typical) + A4 100%-scale PDF export.
 
 Usage:
     python sigil_code.py selftest
     python sigil_code.py serve [port]
-    python sigil_code.py encode <file> [out_dir] [--profile COMPACT|STANDARD|HIGH_RELIABILITY]
+    python sigil_code.py encode <file> [out_dir] [--mode chroma4|chroma8|mono] [--ecc compact|balanced|strong|armored] [--cell-px N]
     python sigil_code.py decode <files_or_pdf_or_zip...> [-o out_path]
+    python sigil_code.py info <image_or_pdf>
+    python sigil_code.py --version
 """
+
+from __future__ import annotations
 
 import argparse
 import hashlib
@@ -46,50 +52,47 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageOps
 from scipy import ndimage
 
-# One-page posters can be legitimately huge (e.g. 200x200 crests @ 72 px = 14k² px).
+import sigil_symbols as ss
+
 Image.MAX_IMAGE_PIXELS = None
 
-# ----------------------------------------------------------------------------
-# Constants & Thermal-Safe Geometry Specs
-# ----------------------------------------------------------------------------
-MAGIC_HDR = b"SO"
-GLYPH_PX = 72                       # Bold 72x72 px Thermal-Safe Alignment Crest (4 bytes/glyph) — CAMERA READABLE!
-ANCHOR_TL_R = 0.88                  # TL outer bullseye radius in glyph units (fits inside 2x2 corner cutout)
-ANCHOR_OUT_R = 0.80                 # TR/BL/BR outer ring radius in glyph units
-QUIET_U = 0.40                      # Tight outer quiet zone
+__version__ = "4.0.0"
+VERSION = ss.VERSION
+MAGIC_NIBBLE = 0x4
 
-INK_BLACK = 0                       # Pure 1-bit thermal black (#000000)
-INK_RGB = (0, 0, 0)
-LAYER_SLICES = (slice(0, 4), slice(4, 12), slice(12, 28), slice(28, 32))
-
-# Chunk formats aligned strictly to 4 bytes (1 Crest = 4 bytes!)
-CHUNK_SPECS = {
-    0: (14, 2, 16, 4),    # 4 glyphs  (2x2) -> 14 B data + 2 B CRC16 (tiny payloads)
-    1: (30, 2, 32, 8),    # 8 glyphs  (2x4) -> 30 B data + 2 B CRC16 (compact/medium)
-    2: (60, 4, 64, 16),   # 16 glyphs (4x4) -> 60 B data + 4 B CRC32 (large payloads)
+ECC_TIERS = (15, 20, 35, 45, 60, 80, 100, 130)
+ECC_PRESETS = {
+    "compact": 20,
+    "balanced": 35,
+    "strong": 60,
+    "armored": 100,
+    "max": 130,
 }
-CHUNK_BAND_H = {0: 2, 1: 2, 2: 4}
+DEFAULT_ECC = "balanced"
+DEFAULT_MODE = "chroma4"
 
-PAGE_MAX_G = {
-    "compact":  14,   # ~14x14 small card — large bold readable symbols
-    "balanced": 18,   # ~18x18 balanced — good camera readability
-    "large":    24,   # ~24x24 large page — more data, still readable
-    "max":      36,   # ~36x36 starting grid — video/large files (grows to fit 1 page)
+MOBILE_MAX_GRID = 220
+
+DATATYPES = {
+    ".txt": 1, ".md": 1, ".log": 1, ".csv": 1, ".json": 2, ".xml": 2,
+    ".yaml": 2, ".yml": 2, ".url": 1, ".html": 2, ".htm": 2,
+    ".png": 3, ".jpg": 3, ".jpeg": 3, ".webp": 3, ".bmp": 3, ".gif": 3,
+    ".avif": 3, ".tif": 3, ".tiff": 3,
+    ".mp4": 4, ".mov": 4, ".mkv": 4, ".avi": 4, ".webm": 4, ".m4v": 4, ".3gp": 4,
+    ".mp3": 5, ".wav": 5, ".ogg": 5, ".m4a": 5, ".opus": 5, ".aac": 5,
 }
-SINGLE_PAGE_MAX_G = 120            # Preferred ceiling for the one code page (keeps crests scannable)
-SINGLE_PAGE_HARD_G = 1020          # Absolute ceiling (header 10-bit limit) — never spill to page 2
-
+DATATYPE_NAMES = {0: "binary", 1: "text", 2: "structured", 3: "image", 4: "video", 5: "audio"}
+TEXT_EXTS = {".txt", ".md", ".json", ".csv", ".log", ".url", ".xml", ".yaml", ".yml", ".html", ".htm"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".gif", ".avif"}
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".3gp"}
-TEXT_EXTS = {".txt", ".md", ".json", ".csv", ".log", ".url", ".xml", ".yaml", ".yml"}
 
 
-# ----------------------------------------------------------------------------
-# Checksums & GF(2^8) Cauchy Reed-Solomon
-# ----------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Checksums & GF(2^8) Berlekamp-Massey + Forney Error-and-Erasure Reed-Solomon
+# ---------------------------------------------------------------------------
 def crc32_bytes(data: bytes) -> int:
     return zlib.crc32(data) & 0xFFFFFFFF
 
@@ -125,76 +128,200 @@ GF8_INV = np.zeros(256, dtype=np.uint8)
 for _a in range(1, 256):
     GF8_INV[_a] = GF8_EXP[255 - int(GF8_LOG[_a])]
 
-
-def cauchy_matrix(k: int, r: int) -> np.ndarray:
-    if k + r > 255:
-        raise ValueError(f"GF(2^8) block limit exceeded: {k}+{r} > 255")
-    i = np.arange(r, dtype=np.int32)[:, None]
-    j = np.arange(k, dtype=np.int32)[None, :]
-    return GF8_INV[i ^ (r + j)]
+_GEN_POLY_CACHE: dict[int, np.ndarray] = {}
+_LOG_VAND_CACHE: dict[tuple[int, int], np.ndarray] = {}
 
 
-def rs_encode_block(chunks: np.ndarray, r: int) -> np.ndarray:
-    G = cauchy_matrix(chunks.shape[0], r)
-    return np.bitwise_xor.reduce(GF8_MUL[G[:, :, None], chunks[None, :, :]], axis=1)
+def _gf_poly_mul(p: list[int], q: list[int]) -> list[int]:
+    r = [0] * (len(p) + len(q) - 1)
+    for j, qj in enumerate(q):
+        if qj:
+            row = GF8_MUL[qj]
+            for i, pi in enumerate(p):
+                r[i + j] ^= int(row[pi])
+    return r
 
 
-def rs_decode_block(known: dict, k: int, r: int, dlen: int) -> np.ndarray:
-    out = np.zeros((k, dlen), dtype=np.uint8)
-    missing, present = [], []
-    for j in range(k):
-        if j in known:
-            out[j] = known[j]
-            present.append(j)
-        else:
-            missing.append(j)
-    m = len(missing)
-    if m == 0:
-        return out
-    repairs = [(idx - k, known[idx]) for idx in sorted(known) if idx >= k]
-    if len(repairs) < m:
-        raise ValueError(f"Needs {m} repair chunks, only {len(repairs)} survived")
-    repairs = repairs[:m]
-    G = cauchy_matrix(k, r)
-    A = np.zeros((m, m), dtype=np.uint8)
-    rhs = np.zeros((m, dlen), dtype=np.uint8)
-    miss_arr = np.array(missing, dtype=np.int32)
-    pres_arr = np.array(present, dtype=np.int32)
-    for row_i, (rep_idx, rep_data) in enumerate(repairs):
-        c = G[rep_idx]
-        rhs[row_i] = rep_data
-        if len(pres_arr):
-            rhs[row_i] ^= np.bitwise_xor.reduce(GF8_MUL[c[pres_arr, None], out[pres_arr]], axis=0)
-        A[row_i] = c[miss_arr]
-    for col in range(m):
-        piv = next((r_i for r_i in range(col, m) if A[r_i, col]), None)
-        if piv is None:
-            raise ValueError("Singular Cauchy submatrix")
-        if piv != col:
-            A[[col, piv]] = A[[piv, col]]
-            rhs[[col, piv]] = rhs[[piv, col]]
-        inv = int(GF8_INV[A[col, col]])
-        if inv != 1:
-            A[col] = GF8_MUL[inv, A[col]]
-            rhs[col] = GF8_MUL[inv, rhs[col]]
-        for r_i in range(m):
-            if r_i != col and A[r_i, col]:
-                f = int(A[r_i, col])
-                A[r_i] ^= GF8_MUL[f, A[col]]
-                rhs[r_i] ^= GF8_MUL[f, rhs[col]]
-    for i, m_idx in enumerate(missing):
-        out[m_idx] = rhs[i]
-    return out
+def _gf_poly_eval(p: list[int], x: int) -> int:
+    y = 0
+    row = GF8_MUL[:, x]
+    for c in reversed(p):
+        y = int(row[y]) ^ c
+    return y
 
 
-def plan_rs_blocks(k_total: int, red_pct: int):
-    max_k = min(140, max(32, int(round(240 / (1.0 + red_pct / 100.0)))))
-    n_blk = max(1, (k_total + max_k - 1) // max_k)
-    base, rem = divmod(k_total, n_blk)
+def rs_generator_poly(nsym: int) -> np.ndarray:
+    """Generator polynomial g(x) = prod_{i=0}^{nsym-1} (x + alpha^i) reversed [g_{nsym-1}..g_0]."""
+    g = _GEN_POLY_CACHE.get(nsym)
+    if g is None:
+        poly = [1]
+        for i in range(nsym):
+            poly = _gf_poly_mul(poly, [int(GF8_EXP[i]), 1])
+        g = np.array(poly[-2::-1], dtype=np.uint8)
+        _GEN_POLY_CACHE[nsym] = g
+    return g
+
+
+def rs_encode_block(msg: bytes, nsym: int) -> bytes:
+    """Systematic RS codeword: msg[0..k-1] followed by nsym parity bytes."""
+    g_rev = rs_generator_poly(nsym)
+    k = len(msg)
+    rem = np.zeros(k + nsym, dtype=np.uint8)
+    rem[:k] = np.frombuffer(msg, dtype=np.uint8)
+    for i in range(k):
+        coef = int(rem[i])
+        if coef:
+            rem[i + 1:i + 1 + nsym] ^= GF8_MUL[coef, g_rev]
+    return msg + rem[k:].tobytes()
+
+
+def _vand_logs(n: int, nsym: int) -> np.ndarray:
+    key = (n, nsym)
+    v = _LOG_VAND_CACHE.get(key)
+    if v is None:
+        j = np.arange(nsym, dtype=np.int32)[:, None]
+        p = np.arange(n - 1, -1, -1, dtype=np.int32)[None, :]
+        v = (j * p) % 255
+        _LOG_VAND_CACHE[key] = v
+    return v
+
+
+def _rs_syndromes(cw_arr: np.ndarray | list[int], nsym: int) -> list[int]:
+    cw = np.asarray(cw_arr, dtype=np.uint8)
+    nz = np.nonzero(cw)[0]
+    if len(nz) == 0:
+        return [0] * nsym
+    v_log = _vand_logs(len(cw), nsym)[:, nz]
+    c_log = GF8_LOG[cw[nz]].astype(np.int32)[None, :]
+    terms = GF8_EXP[v_log + c_log]
+    return np.bitwise_xor.reduce(terms, axis=1).tolist()
+
+
+def _rs_decode_core(cw_in: list[int], nsym: int, erase_pos: list[int]) -> bytes:
+    """Error-and-erasure Berlekamp-Massey + vectorized Chien + Forney over GF(2^8)."""
+    cw = np.array(cw_in, dtype=np.uint8)
+    n = len(cw)
+    syn = _rs_syndromes(cw, nsym)
+    if max(syn) == 0:
+        return cw.tobytes()
+    if len(erase_pos) > nsym:
+        raise ValueError("Too many erasures")
+
+    gamma = [1]
+    for i in erase_pos:
+        p = n - 1 - i
+        gamma = _gf_poly_mul(gamma, [1, int(GF8_EXP[p])])
+
+    err_loc = list(gamma)
+    old_loc = list(gamma)
+    synd_shift = len(erase_pos)
+
+    for i in range(nsym - synd_shift):
+        k = i + synd_shift
+        delta = syn[k]
+        for j in range(1, len(err_loc)):
+            delta ^= int(GF8_MUL[err_loc[j], syn[k - j]])
+        old_loc = [0] + old_loc
+        if delta != 0:
+            if len(old_loc) > len(err_loc):
+                mul_d = GF8_MUL[delta]
+                inv_d = GF8_MUL[int(GF8_INV[delta])]
+                new_loc = [int(mul_d[c]) for c in old_loc]
+                old_loc = [int(inv_d[c]) for c in err_loc]
+                err_loc = new_loc
+            if len(old_loc) > len(err_loc):
+                err_loc.extend([0] * (len(old_loc) - len(err_loc)))
+            mul_d = GF8_MUL[delta]
+            for j, c in enumerate(old_loc):
+                err_loc[j] ^= int(mul_d[c])
+
+    while len(err_loc) > 1 and err_loc[-1] == 0:
+        err_loc.pop()
+
+    deg = len(err_loc) - 1
+    if (deg - synd_shift) * 2 + synd_shift > nsym:
+        raise ValueError("Too many errors to locate")
+
+    # Vectorized Chien search across all n positions
+    inv_xs = GF8_EXP[(255 - np.arange(n - 1, -1, -1, dtype=np.int32)) % 255]
+    y = np.zeros(n, dtype=np.uint8)
+    for c in reversed(err_loc):
+        y = GF8_MUL[y, inv_xs] ^ np.uint8(c)
+    err_indices = np.nonzero(y == 0)[0]
+    if len(err_indices) != deg:
+        raise ValueError("Chien root count mismatch")
+
+    omega = _gf_poly_mul(syn, err_loc)[:nsym]
+    err_deriv = [err_loc[j] if j % 2 == 1 else 0 for j in range(1, len(err_loc))] or [0]
+
+    for i in err_indices:
+        ii = int(i)
+        p = n - 1 - ii
+        X = int(GF8_EXP[p])
+        inv_x = int(inv_xs[ii])
+        num = _gf_poly_eval(omega, inv_x)
+        den = _gf_poly_eval(err_deriv, inv_x)
+        if den == 0:
+            raise ValueError("Forney zero denominator")
+        mag = int(GF8_MUL[X, int(GF8_MUL[num, int(GF8_INV[den])])])
+        cw[ii] ^= np.uint8(mag)
+
+    if max(_rs_syndromes(cw, nsym)) != 0:
+        raise ValueError("RS syndrome verification failed")
+    return cw.tobytes()
+
+
+def rs_decode_block_soft(cw_bytes: bytes, conf: np.ndarray, kb: int, rb: int) -> bytes:
+    """
+    Decode one RS(kb+rb, kb) codeword using soft module confidences.
+    Tries clean syndrome fast path first, then soft-erasure flagging, then
+    error-only BM and progressive erasure budgets until syndrome == 0.
+    """
+    cw = list(cw_bytes)
+    syn = _rs_syndromes(cw, rb)
+    if max(syn) == 0:
+        return cw_bytes[:kb]
+
+    order = np.argsort(conf, kind="mergesort")
+    low_conf = [int(i) for i in order if conf[i] < 0.30]
+    if len(low_conf) > rb:
+        low_conf = low_conf[:rb]
+
+    # Candidate erasure strategies ordered from sharpest to safest fallback
+    # Only flag genuinely low-confidence bytes (never overwrite crystal-clear bytes)
+    candidates: list[list[int]] = []
+    if low_conf:
+        candidates.append(low_conf)
+    candidates.append([])  # pure error-only BM (fixes up to rb//2 unknown errors)
+    for frac in (0.90, 0.75, 0.55, 0.35):
+        cap = max(1, int(rb * frac))
+        cand = [int(i) for i in order[:cap] if conf[i] < 0.48]
+        if cand and cand not in candidates:
+            candidates.append(cand)
+    max_unc = [int(i) for i in order[:rb] if conf[i] < 0.52]
+    if max_unc and max_unc not in candidates:
+        candidates.append(max_unc)
+
+    for er in candidates:
+        try:
+            dec = _rs_decode_core(cw, rb, er)
+            return dec[:kb]
+        except ValueError:
+            continue
+    raise ValueError(f"Block repair failed (needs <= {rb} erasures or <= {rb // 2} errors)")
+
+
+def plan_rs_blocks(stream_bytes: int, red_pct: int) -> list[tuple[int, int]]:
+    """Partition stream_bytes into balanced RS(k+r, k) blocks with k+r <= 255."""
+    if stream_bytes <= 0:
+        return [(1, max(4, int(math.ceil(red_pct / 100.0))))]
+    max_k = min(180, max(16, int(round(240.0 / (1.0 + red_pct / 100.0)))))
+    n_blk = max(1, (stream_bytes + max_k - 1) // max_k)
+    base, rem = divmod(stream_bytes, n_blk)
     blocks = []
     for b in range(n_blk):
         kb = base + (1 if b < rem else 0)
-        rb = max(1, int(math.ceil(kb * red_pct / 100.0)))
+        rb = max(4, int(math.ceil(kb * red_pct / 100.0)))
         if kb + rb > 255:
             rb = 255 - kb
         blocks.append((kb, rb))
@@ -212,10 +339,28 @@ def coprime_stride(n: int) -> int:
     return s
 
 
-# ----------------------------------------------------------------------------
-# Smart Media Pre-Compression (AVIF Image + FFmpeg Video + LZMA/Zlib Data)
-# ----------------------------------------------------------------------------
-def _find_ffmpeg():
+def normalize_ecc(ecc: str | int | None) -> int:
+    if ecc is None:
+        return ECC_PRESETS[DEFAULT_ECC]
+    if isinstance(ecc, int):
+        pct = int(ecc)
+    else:
+        key = str(ecc).strip().lower()
+        if key in ECC_PRESETS:
+            pct = ECC_PRESETS[key]
+        else:
+            pct = int(key.rstrip("%"))
+    # Snap to closest supported tier >= pct (or highest)
+    for t in ECC_TIERS:
+        if t >= pct:
+            return t
+    return ECC_TIERS[-1]
+
+
+# ---------------------------------------------------------------------------
+# Smart Media & Container Compression
+# ---------------------------------------------------------------------------
+def _find_ffmpeg() -> str | None:
     exe = shutil.which("ffmpeg")
     if exe:
         return exe
@@ -236,34 +381,29 @@ def compress_image_smart(raw: bytes, orig_name: str, target_bytes: int = 2100):
             im = im.convert("RGB")
     except Exception:
         return raw, orig_name, False
-
     w, h = im.size
     best_bytes, best_name = raw, orig_name
     stem = Path(orig_name).stem or "image"
-    dim_caps = [None, 1280, 960, 720, 512, 384, 288, 224]
-    qualities = [58, 45, 36, 28, 22, 16, 10]
-
-    for cap in dim_caps:
+    for cap in (None, 1280, 960, 720, 512, 384, 288, 224):
         if cap is not None and max(w, h) <= cap:
             continue
-        im_cur = im if cap is None else im.resize(
+        cur = im if cap is None else im.resize(
             (max(1, int(round(w * cap / max(w, h)))), max(1, int(round(h * cap / max(w, h))))),
             Image.Resampling.LANCZOS,
         )
-        for q in qualities:
+        for q in (58, 45, 36, 28, 22, 16, 10):
             buf = io.BytesIO()
             try:
-                im_cur.save(buf, "AVIF", quality=q, speed=6)
+                cur.save(buf, "AVIF", quality=q, speed=6)
                 cand, cname = buf.getvalue(), f"{stem}.avif"
             except Exception:
                 buf = io.BytesIO()
-                im_cur.save(buf, "WEBP", quality=q, method=6)
+                cur.save(buf, "WEBP", quality=q, method=6)
                 cand, cname = buf.getvalue(), f"{stem}.webp"
             if len(cand) < len(best_bytes):
                 best_bytes, best_name = cand, cname
             if len(cand) <= target_bytes:
                 return cand, cname, True
-
     return best_bytes, best_name, best_bytes is not raw
 
 
@@ -284,94 +424,108 @@ def compress_video_smart(raw: bytes, orig_name: str, target_bytes: int = 120000)
     ff = _find_ffmpeg()
     if not ff:
         return raw, orig_name, False
-
     stem = Path(orig_name).stem or "video"
-    tmp_dir = Path(tempfile.mkdtemp(prefix="sigil_vid_"))
+    tmp = Path(tempfile.mkdtemp(prefix="sigil_vid_"))
     try:
-        in_fp = tmp_dir / Path(orig_name).name
-        out_fp = tmp_dir / f"{stem}_compact.mp4"
-        in_fp.write_bytes(raw)
-        dur = max(1.0, _probe_video_duration(ff, in_fp))
-        total_kbps = max(22, min(320, int((target_bytes * 8) / dur / 1000.0 * 0.90)))
+        inp, outp = tmp / Path(orig_name).name, tmp / f"{stem}_compact.mp4"
+        inp.write_bytes(raw)
+        dur = max(1.0, _probe_video_duration(ff, inp))
+        kbps = max(22, min(320, int((target_bytes * 8) / dur / 1000.0 * 0.90)))
         vcodecs = [
             ["-c:v", "h264_mf", "-pix_fmt", "yuv420p"],
             ["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p"],
             ["-c:v", "mpeg4"],
         ]
-        # Escalate from readable to tiny until the whole clip reaches target.
         a24 = ["-c:a", "aac", "-b:a", "24k", "-ac", "1"]
         a16 = ["-c:a", "aac", "-b:a", "16k", "-ar", "16000", "-ac", "1"]
         a8 = ["-c:a", "aac", "-b:a", "8k", "-ar", "8000", "-ac", "1"]
         tiers = [
-            (320 if target_bytes <= 220000 else 480, 12 if dur >= 6.0 else 15, a24, total_kbps),
-            (240, 8, a16, max(10, int(total_kbps * 0.6))),
-            (160, 6, a16, max(7, int(total_kbps * 0.35))),
+            (320 if target_bytes <= 220000 else 480, 12 if dur >= 6.0 else 15, a24, kbps),
+            (240, 8, a16, max(10, int(kbps * 0.6))),
+            (160, 6, a16, max(7, int(kbps * 0.35))),
             (96, 4, a8, 6),
             (64, 3, a8, 4),
         ]
         best = None
-        for width_cap, fps_cap, audio_args, kbps in tiers:
+        for width_cap, fps_cap, audio, br in tiers:
             for vc in vcodecs:
-                v_args = [*vc, "-b:v", f"{kbps}k"]
-                cmd = [
-                    ff, "-y", "-i", str(in_fp),
-                    "-map", "0:v:0", "-map", "0:a?",
-                    "-vf", f"scale='min({width_cap},iw)':-2,fps={fps_cap}",
-                    *v_args,
-                    *audio_args,
-                    "-movflags", "+faststart",
-                    str(out_fp),
-                ]
+                cmd = [ff, "-y", "-i", str(inp), "-map", "0:v:0", "-map", "0:a?",
+                       "-vf", f"scale='min({width_cap},iw)':-2,fps={fps_cap}",
+                       *vc, "-b:v", f"{br}k", *audio, "-movflags", "+faststart", str(outp)]
                 try:
                     subprocess.run(cmd, capture_output=True, timeout=180)
                 except Exception:
                     continue
-                if not out_fp.exists():
+                if not outp.exists():
                     continue
-                sz = out_fp.stat().st_size
+                sz = outp.stat().st_size
                 if not (1000 < sz < len(raw)):
                     continue
                 if sz <= target_bytes:
-                    return out_fp.read_bytes(), f"{stem}.mp4", True
+                    return outp.read_bytes(), f"{stem}.mp4", True
                 if best is None or sz < len(best):
-                    best = out_fp.read_bytes()
-        if best is not None and len(best) > target_bytes:
-            # Final camera-friendly tier: smallest still playable A/V package.
-            cmd = [ff, "-y", "-i", str(in_fp), "-map", "0:v:0", "-map", "0:a?",
-                   "-vf", "scale='min(48,iw)':-2,fps=2", *vcodecs[0], "-b:v", "3k",
-                   *a8, "-movflags", "+faststart", str(out_fp)]
-            try:
-                subprocess.run(cmd, capture_output=True, timeout=180)
-                if out_fp.exists() and 1000 < out_fp.stat().st_size < len(best):
-                    best = out_fp.read_bytes()
-            except Exception:
-                pass
+                    best = outp.read_bytes()
         if best is not None:
             return best, f"{stem}.mp4", True
     finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        shutil.rmtree(tmp, ignore_errors=True)
     return raw, orig_name, False
 
 
-def _smart_compress(payload: bytes):
+def _uleb_enc(n: int) -> bytes:
+    out = bytearray()
+    v = int(n)
+    while v >= 0x80:
+        out.append((v & 0x7F) | 0x80)
+        v >>= 7
+    out.append(v)
+    return bytes(out)
+
+
+def _uleb_dec(buf: bytes, pos: int) -> tuple[int, int]:
+    val, shift = 0, 0
+    while True:
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, pos
+        shift += 7
+
+
+def _pack_container(data: bytes, name: str) -> bytes:
+    nb = name.encode("utf-8")[:240]
+    return _uleb_enc(len(nb)) + nb + _uleb_enc(len(data)) + struct.pack("<I", crc32_bytes(data)) + data
+
+
+def _unpack_container(container: bytes) -> tuple[str, bytes]:
+    nlen, pos = _uleb_dec(container, 0)
+    name = container[pos:pos + nlen].decode("utf-8", errors="replace")
+    pos += nlen
+    raw_len, pos = _uleb_dec(container, pos)
+    raw_crc = struct.unpack_from("<I", container, pos)[0]
+    pos += 4
+    raw = container[pos:pos + raw_len]
+    if len(raw) != raw_len or crc32_bytes(raw) != raw_crc:
+        raise ValueError("CRC32 mismatch on reconstructed file")
+    return name, raw
+
+
+def _smart_compress(payload: bytes) -> tuple[bytes, int]:
     n = len(payload)
-    if n < 48:
+    if n < 24:
         return payload, 0
     best, cid = payload, 0
     if n <= 25 * 1024 * 1024:
-        z = zlib.compress(payload, level=6)
-        if len(z) < len(best) * 0.97:
+        co = zlib.compressobj(level=9, wbits=-15)
+        z = co.compress(payload) + co.flush()
+        if len(z) < len(best):
             best, cid = z, 1
         if n <= 2 * 1024 * 1024:
-            lz = lzma.compress(payload, preset=3)
-            if len(lz) < len(best) * 0.97:
+            lz = lzma.compress(payload, format=lzma.FORMAT_RAW,
+                               filters=[{"id": lzma.FILTER_LZMA2, "preset": 5}])
+            if len(lz) < len(best):
                 best, cid = lz, 2
-    else:
-        sample = payload[:262144]
-        if len(zlib.compress(sample, level=3)) < len(sample) * 0.94:
-            z = zlib.compress(payload, level=4)
-            if len(z) < len(best) * 0.97:
-                best, cid = z, 1
     return best, cid
 
 
@@ -379,1206 +533,339 @@ def _smart_decompress(stream: bytes, comp_id: int) -> bytes:
     if comp_id == 0:
         return stream
     if comp_id == 1:
-        return zlib.decompress(stream)
+        return zlib.decompress(stream, wbits=-15)
     if comp_id == 2:
-        return lzma.decompress(stream)
-    raise ValueError(f"Unknown compression id {comp_id}")
+        return lzma.decompress(stream, format=lzma.FORMAT_RAW,
+                               filters=[{"id": lzma.FILTER_LZMA2}])
+    raise ValueError(f"Unsupported compression id {comp_id}")
 
 
-# ----------------------------------------------------------------------------
-# 32-Bit Decoupled Thermal-Grade Alignment Crest & Deconvolution Decoder
-# ----------------------------------------------------------------------------
-def _build_crest_basis(S: int = GLYPH_PX):
-    """
-    32-bit (4 FULL BYTES/glyph!) Decoupled 4+8+16+4 Thermal Crest inside SxS cell:
-    Leaves 0.15S (~7px) white gap between adjacent cells & wide valleys between layers:
-      0..3   : 4 inner quadrant orbs (90 deg, r = 0.13S) — zero center collision!
-      4..11  : 8 floating octagon chords (r = 0.255S, trimmed 18%..82%)
-      12..27 : 16 outer dial rays (22.5 deg, r = 0.320S .. 0.425S)
-      28..31 : 4 corner satellite alignment orbs ((±0.37S, ±0.37S))
-    """
-    SS = 4
-    S4 = S * SS
-    cx4 = cy4 = (S4 - 1) / 2.0
-    basis = np.zeros((32, S, S), dtype=np.float32)
-
-    dr_in = max(4, int(round(S * 0.060 * SS)))   # inner orb dot radius — bolder at 72px
-    st_mid = max(4, int(round(S * 0.068 * SS)))  # octagon chord stroke width
-    st_out = max(4, int(round(S * 0.072 * SS)))  # outer ray stroke width — clearly visible
-
-    ri = 0.130 * S4
-    for k in range(4):
-        a = (k + 0.5) * math.pi / 2.0
-        px, py = cx4 + ri * math.cos(a), cy4 + ri * math.sin(a)
-        im = Image.new("L", (S4, S4), 0); d = ImageDraw.Draw(im)
-        d.ellipse([px - dr_in, py - dr_in, px + dr_in, py + dr_in], fill=255)
-        basis[k] = np.asarray(im.resize((S, S), Image.Resampling.BOX), dtype=np.float32) / 255.0
-
-    rv = 0.255 * S4
-    v8 = [(cx4 + rv * math.cos(k * math.pi / 4.0), cy4 + rv * math.sin(k * math.pi / 4.0)) for k in range(8)]
-    for k in range(8):
-        ax, ay = v8[k]; bx, by = v8[(k + 1) % 8]
-        p0 = (ax + 0.18 * (bx - ax), ay + 0.18 * (by - ay))
-        p1 = (ax + 0.82 * (bx - ax), ay + 0.82 * (by - ay))
-        im = Image.new("L", (S4, S4), 0); d = ImageDraw.Draw(im)
-        d.line([p0, p1], fill=255, width=st_mid)
-        basis[4 + k] = np.asarray(im.resize((S, S), Image.Resampling.BOX), dtype=np.float32) / 255.0
-
-    r2_0, r2_1 = 0.320 * S4, 0.425 * S4
-    for k in range(16):
-        a = k * math.pi / 8.0
-        p0 = (cx4 + r2_0 * math.cos(a), cy4 + r2_0 * math.sin(a))
-        p1 = (cx4 + r2_1 * math.cos(a), cy4 + r2_1 * math.sin(a))
-        im = Image.new("L", (S4, S4), 0); d = ImageDraw.Draw(im)
-        d.line([p0, p1], fill=255, width=st_out)
-        basis[12 + k] = np.asarray(im.resize((S, S), Image.Resampling.BOX), dtype=np.float32) / 255.0
-
-    cr = max(4, int(round(S * 0.072 * SS)))   # corner satellite orb radius — bold & clear
-    c_off = 0.37 * S4
-    for idx, (sx, sy) in enumerate([(-1, -1), (1, -1), (1, 1), (-1, 1)]):
-        px, py = cx4 + sx * c_off, cy4 + sy * c_off
-        im = Image.new("L", (S4, S4), 0); d = ImageDraw.Draw(im)
-        d.ellipse([px - cr, py - cr, px + cr, py + cr], fill=255)
-        basis[28 + idx] = np.asarray(im.resize((S, S), Image.Resampling.BOX), dtype=np.float32) / 255.0
-
-    hub = np.zeros((S, S), dtype=bool)
-    valid_px = np.ones(S * S, dtype=bool)
-    Bv = basis.reshape(32, S * S)
-    pinv = np.linalg.solve(Bv @ Bv.T + 0.08 * np.eye(32, dtype=np.float32), Bv)
-    return basis, hub.astype(np.float32), valid_px, pinv
+# ---------------------------------------------------------------------------
+# Compact 64-bit Header (8 bytes, 24-bit CRC)
+# ---------------------------------------------------------------------------
+def pack_header(mode: int, comp: int, dtype: int, ecc_pct: int, N: int, stream_bytes: int) -> np.ndarray:
+    ecc_idx = ECC_TIERS.index(normalize_ecc(ecc_pct))
+    n_half = N // 2
+    if not (0 <= stream_bytes < (1 << 18)):
+        raise ValueError(f"Stream size {stream_bytes} exceeds 18-bit single-page limit")
+    val40 = (
+        ((MAGIC_NIBBLE & 0xF) << 36)
+        | ((mode & 0x3) << 34)
+        | ((comp & 0x3) << 32)
+        | ((dtype & 0x7) << 29)
+        | ((ecc_idx & 0x7) << 26)
+        | ((n_half & 0xFF) << 18)
+        | (stream_bytes & 0x3FFFF)
+    )
+    hdr5 = val40.to_bytes(5, "big")
+    crc24 = (zlib.crc32(hdr5) & 0xFFFFFF).to_bytes(3, "big")
+    body = hdr5 + crc24
+    return np.unpackbits(np.frombuffer(body, dtype=np.uint8), bitorder="big")
 
 
-CREST_BASIS, CREST_HUB, CREST_VALID_PX, PINV_32 = _build_crest_basis(GLYPH_PX)
-
-
-# ----------------------------------------------------------------------------
-# Deterministic Coordinate Whitening & Flush-Anchor Matrix Layout
-# ----------------------------------------------------------------------------
-def _cell_whiten_masks(rc_arr: np.ndarray) -> np.ndarray:
-    r = rc_arr[:, 0].astype(np.uint64)
-    c = rc_arr[:, 1].astype(np.uint64)
-    z = (r * np.uint64(0x9E3779B97F4A7C15)) ^ (c * np.uint64(0xBF58476D1CE4E5B9)) ^ np.uint64(0x517CC1B727220A95)
-    z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
-    z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
-    return ((z ^ (z >> np.uint64(31))) & np.uint64(0xFFFFFFFF)).astype(np.uint32)
-
-
-HDR_WHITEN32 = np.array([0xA53C96E1, 0x39E2B417, 0xC4951F62, 0x6F18D2A4, 0x91D35B4E], dtype=np.uint32)
-
-
-def orbit_grid_coords(Gx: int, Gy: int, band_h: int = 2):
-    """
-    Flush-corner grid:
-      - 4 Circular Anchors sit cleanly inside the 2x2 corner cutouts (0..1, Gx-2..Gx-1)
-      - 5-glyph Header copies (20 B = 16 B metadata + 4 B CRC32) sit right beside anchors!
-      - Every remaining cell between anchors holds data seamlessly (zero empty corridors!).
-    """
-    if Gx < 10 or Gy < 5:
-        raise ValueError(f"Orbit grid {Gx}x{Gy} too small (min 10x5)")
-
-    anchor_cells = set()
-    for r in (0, 1, Gy - 2, Gy - 1):
-        for c in (0, 1, Gx - 2, Gx - 1):
-            anchor_cells.add((r, c))
-
-    # Place 5 header glyphs at row 0 & row Gy-1 right beside the 2x2 anchors
-    if Gx >= 14:
-        copies_rc = [
-            [(0, 2 + c) for c in range(5)],
-            [(0, Gx - 7 + c) for c in range(5)],
-            [(Gy - 1, 2 + c) for c in range(5)],
-            [(Gy - 1, Gx - 7 + c) for c in range(5)],
-        ]
-    else:
-        copies_rc = [
-            [(0, 2 + c) for c in range(5)],
-            [(Gy - 1, Gx - 7 + c) for c in range(5)],
-        ]
-
-    reserved = set(anchor_cells) | {rc for grp in copies_rc for rc in grp}
-    data_list = []
-    for rb in range(0, Gy, band_h):
-        cols = range(Gx) if (rb // band_h) % 2 == 0 else range(Gx - 1, -1, -1)
-        r_end = min(Gy, rb + band_h)
-        for c in cols:
-            for r in range(rb, r_end):
-                if (r, c) not in reserved:
-                    data_list.append((r, c))
-    return copies_rc, np.array(data_list, dtype=np.int32)
-
-
-def rc_to_uv(rc_arr: np.ndarray) -> np.ndarray:
-    return np.stack([rc_arr[:, 1].astype(np.float64) + 0.5, rc_arr[:, 0].astype(np.float64) + 0.5], axis=1)
-
-
-def compute_orbit_grid(need_k: int, chunk_id: int, red_pct: int, max_G: int):
-    _, _, _, g_per_chunk = CHUNK_SPECS[chunk_id]
-
-    def _cap(Gx: int, Gy: int) -> int:
-        n_res = 16 + (20 if Gx >= 14 else 10)  # 4 x 2x2 corner anchors + 20 or 10 header glyphs
-        return (Gx * Gy - n_res) // g_per_chunk
-
-    blks = plan_rs_blocks(need_k, red_pct)
-    need_tot = need_k + sum(rb for _, rb in blks)
-    need_glyphs = need_tot * g_per_chunk
-
-    if _cap(max_G, max_G) >= need_tot:
-        g_try = max(10, int(math.ceil(math.sqrt(need_glyphs + 36))))
-        while _cap(g_try, max(5, int(math.ceil((need_glyphs + (36 if g_try >= 14 else 26)) / g_try)))) < need_tot:
-            g_try += 1
-        Gy = max(5, int(math.ceil((need_glyphs + (36 if g_try >= 14 else 26)) / g_try)))
-        while _cap(g_try, Gy) < need_tot:
-            Gy += 1
-        return g_try, Gy, need_k, sum(rb for _, rb in blks), blks
-
-    avail = _cap(max_G, max_G)
-    lo, hi = 1, avail
-    best = (1, 1, [(1, 1)])
-    while lo <= hi:
-        mid = (lo + hi) // 2
-        b = plan_rs_blocks(mid, red_pct)
-        r_sum = sum(rb for _, rb in b)
-        if mid + r_sum <= avail:
-            best = (mid, r_sum, b)
-            lo = mid + 1
-        else:
-            hi = mid - 1
-    return max_G, max_G, best[0], best[1], best[2]
-
-
-# ----------------------------------------------------------------------------
-# Header & 32-Bit Chunk Packing
-# ----------------------------------------------------------------------------
-def pack_orbit_header(comp: int, chunk_id: int, red_pct: int,
-                      Gx: int, Gy: int, page_idx: int, total_pages: int,
-                      page_k: int, file_id: int) -> np.ndarray:
-    """Pack 16 B payload + 4 B CRC32 = 20 B = 5 x 32-bit glyphs."""
-    flags = (comp & 3) | ((chunk_id & 3) << 2)
-    packed_geo = (Gx & 0x3FF) | ((Gy & 0x3FF) << 10) | ((page_k & 0xFFF) << 20)
-    h16 = struct.pack("<2sBBIHHI", MAGIC_HDR, flags, red_pct, packed_geo, page_idx, total_pages, file_id)
-    h20 = h16 + struct.pack("<I", crc32_bytes(h16))
-    vals = np.frombuffer(h20, dtype="<u4").copy()
-    return vals ^ HDR_WHITEN32
-
-
-def unpack_orbit_header(vals32: np.ndarray):
-    clean = (vals32.astype(np.uint32) ^ HDR_WHITEN32).astype("<u4")
-    b20 = clean.tobytes()
-    if b20[:2] != MAGIC_HDR:
+def unpack_header(bits64: np.ndarray) -> dict | None:
+    if len(bits64) < ss.HEADER_BITS:
         return None
-    if crc32_bytes(b20[:16]) != struct.unpack_from("<I", b20, 16)[0]:
+    body = np.packbits(np.asarray(bits64[:ss.HEADER_BITS], dtype=np.uint8), bitorder="big").tobytes()
+    hdr5, crc_got = body[:5], int.from_bytes(body[5:8], "big")
+    if (zlib.crc32(hdr5) & 0xFFFFFF) != crc_got:
         return None
-    _, flags, red_pct, packed_geo, page_idx, total_pages, file_id = struct.unpack("<2sBBIHHI", b20[:16])
+    val40 = int.from_bytes(hdr5, "big")
+    magic = (val40 >> 36) & 0xF
+    if magic != MAGIC_NIBBLE:
+        return None
+    mode = (val40 >> 34) & 0x3
+    if mode not in ss.BITS_PER_MODULE:
+        return None
+    comp = (val40 >> 32) & 0x3
+    if comp > 2:
+        return None
+    dtype = (val40 >> 29) & 0x7
+    ecc_idx = (val40 >> 26) & 0x7
+    N = ((val40 >> 18) & 0xFF) * 2
+    if not (ss.MIN_N <= N <= ss.MAX_N):
+        return None
+    stream_bytes = val40 & 0x3FFFF
     return dict(
-        comp=flags & 3,
-        chunk_id=(flags >> 2) & 3,
-        red_pct=red_pct,
-        Gx=packed_geo & 0x3FF,
-        Gy=(packed_geo >> 10) & 0x3FF,
-        page_K=(packed_geo >> 20) & 0xFFF,
-        page_index=page_idx,
-        total_pages=total_pages,
-        file_id=file_id,
+        mode=mode, comp=comp, dtype=dtype, ecc_pct=ECC_TIERS[ecc_idx],
+        N=N, stream_bytes=stream_bytes,
     )
 
 
-def chunks_to_glyph32(chunks: np.ndarray, chunk_id: int) -> np.ndarray:
-    n, _ = chunks.shape
-    _, clen, _, _ = CHUNK_SPECS[chunk_id]
-    crcs = np.empty((n, clen), dtype=np.uint8)
-    for i in range(n):
-        row = chunks[i].tobytes()
-        if clen == 2:
-            crcs[i] = np.frombuffer(struct.pack("<H", crc16_ccitt(row)), dtype=np.uint8)
-        else:
-            crcs[i] = np.frombuffer(struct.pack("<I", crc32_bytes(row)), dtype=np.uint8)
-    return np.ascontiguousarray(np.hstack([chunks, crcs]).reshape(-1, 4)).view("<u4").ravel()
-
-
-def _chunk_crc_ok(row: bytes, dlen: int, clen: int) -> bool:
-    if clen == 2:
-        return crc16_ccitt(row[:dlen]) == struct.unpack_from("<H", row, dlen)[0]
-    return crc32_bytes(row[:dlen]) == struct.unpack_from("<I", row, dlen)[0]
-
-
-def glyph32_to_valid_chunks(gvals: np.ndarray, n_chunks: int, chunk_id: int) -> dict:
-    dlen, clen, ctot, g_per_chunk = CHUNK_SPECS[chunk_id]
-    need = n_chunks * g_per_chunk
-    raw = np.ascontiguousarray(gvals[:need].astype("<u4")).view(np.uint8).reshape(n_chunks, ctot)
-    valid = {}
-    for i in range(n_chunks):
-        row = raw[i].tobytes()
-        if _chunk_crc_ok(row, dlen, clen):
-            valid[i] = raw[i, :dlen]
-    return valid
-
-
-def _rescue_soft_chunks(gvals: np.ndarray, weights: np.ndarray, phys_indices: list,
-                        chunk_id: int, layer_thrs: np.ndarray) -> dict:
-    """Soft-bit Chase-1 fallback for damaged chunks using exact per-layer Otsu thresholds."""
-    dlen, clen, ctot, g_per_chunk = CHUNK_SPECS[chunk_id]
-    margins = np.abs(weights - layer_thrs[None, :])
-    rescued = {}
-    for pidx in phys_indices:
-        gs = pidx * g_per_chunk
-        ge = gs + g_per_chunk
-        m_sub = margins[gs:ge]
-        order = np.argsort(m_sub, axis=None)
-        base_g = gvals[gs:ge].copy()
-        for flat_i in order[:10]:
-            if float(m_sub.ravel()[flat_i]) >= 0.28:
-                break
-            g_off, bit_k = divmod(int(flat_i), 32)
-            gv = base_g.copy()
-            gv[g_off] ^= (np.uint32(1) << np.uint32(bit_k))
-            b4 = np.ascontiguousarray(gv.astype("<u4")).view(np.uint8).reshape(ctot)
-            if _chunk_crc_ok(b4.tobytes(), dlen, clen):
-                rescued[pidx] = b4[:dlen]
-                break
-    return rescued
-
-
-# ----------------------------------------------------------------------------
-# Pure 1-Bit Thermal Black & White Canvas Rendering + Streaming PDF
-# ----------------------------------------------------------------------------
-def _anchor_uvs(Gx: int, Gy: int):
-    return [(1.0, 1.0), (Gx - 1.0, 1.0), (1.0, Gy - 1.0), (Gx - 1.0, Gy - 1.0)]
-
-
-def render_orbit_page(Gx: int, Gy: int, hdr_vals32: np.ndarray, data_vals32: np.ndarray, band_h: int = 2) -> np.ndarray:
-    S = GLYPH_PX
-    pad_px = int(round(QUIET_U * S))
-    W = Gx * S + 2 * pad_px
-    H = Gy * S + 2 * pad_px
-
-    canvas = np.full((H, W), 255.0, dtype=np.float32)
-    copies_rc, d_rc = orbit_grid_coords(Gx, Gy, band_h=band_h)
-    n_fill = min(len(data_vals32), len(d_rc))
-    shifts32 = np.arange(32, dtype=np.uint32)[None, :]
-
-    if n_fill > 0:
-        w_vals = data_vals32[:n_fill] ^ _cell_whiten_masks(d_rc[:n_fill])
-        bits32 = ((w_vals[:, None] >> shifts32) & np.uint32(1)).astype(np.float32)
-        g_img = np.where(
-            np.clip(CREST_HUB[None, :, :] + np.tensordot(bits32, CREST_BASIS, axes=([1], [0])), 0.0, 1.0) > 0.42,
-            float(INK_BLACK), 255.0,
-        ).astype(np.float32)
-        for k in range(n_fill):
-            r, c = int(d_rc[k, 0]), int(d_rc[k, 1])
-            x0, y0 = pad_px + c * S, pad_px + r * S
-            canvas[y0:y0 + S, x0:x0 + S] = g_img[k]
-
-    if n_fill < len(d_rc):
-        tail_rc = d_rc[n_fill:]
-        idle_vals = np.full(len(tail_rc), 0x0FF00FF0, dtype=np.uint32) ^ _cell_whiten_masks(tail_rc)
-        tbits = ((idle_vals[:, None] >> shifts32) & np.uint32(1)).astype(np.float32)
-        t_img = np.where(
-            np.clip(CREST_HUB[None, :, :] + np.tensordot(tbits, CREST_BASIS, axes=([1], [0])), 0.0, 1.0) > 0.42,
-            float(INK_BLACK), 255.0,
-        ).astype(np.float32)
-        for k in range(len(tail_rc)):
-            r, c = int(tail_rc[k, 0]), int(tail_rc[k, 1])
-            x0, y0 = pad_px + c * S, pad_px + r * S
-            canvas[y0:y0 + S, x0:x0 + S] = t_img[k]
-
-    # Render 5-glyph corner headers edge-to-edge beside anchors
-    bits_h = ((hdr_vals32[:, None] >> shifts32) & np.uint32(1)).astype(np.float32)
-    h_img = np.where(
-        np.clip(CREST_HUB[None, :, :] + np.tensordot(bits_h, CREST_BASIS, axes=([1], [0])), 0.0, 1.0) > 0.42,
-        float(INK_BLACK), 255.0,
-    ).astype(np.float32)
-    for grp in copies_rc:
-        for k, (r, c) in enumerate(grp):
-            x0, y0 = pad_px + c * S, pad_px + r * S
-            canvas[y0:y0 + S, x0:x0 + S] = h_img[k]
-
-    im_rgb = Image.fromarray(canvas.astype(np.uint8), mode="L").convert("RGB")
-    dr = ImageDraw.Draw(im_rgb)
-
-    # Flush 2x2 Circular Concentric Bullseyes with wide white moats (never merge under thermal bloom!)
-    for idx, (au, av) in enumerate(_anchor_uvs(Gx, Gy)):
-        cx = pad_px + au * S
-        cy = pad_px + av * S
-        if idx == 0:
-            r_out, r_mid, r_in = ANCHOR_TL_R * S, 0.54 * S, 0.32 * S
-        else:
-            r_out, r_mid, r_in = ANCHOR_OUT_R * S, 0.48 * S, 0.22 * S
-        dr.ellipse([cx - r_out, cy - r_out, cx + r_out, cy + r_out], fill=INK_RGB)
-        dr.ellipse([cx - r_mid, cy - r_mid, cx + r_mid, cy + r_mid], fill=(255, 255, 255))
-        dr.ellipse([cx - r_in, cy - r_in, cx + r_in, cy + r_in], fill=INK_RGB)
-
-    return np.asarray(im_rgb, dtype=np.uint8)
-
-
-class StreamingPDFWriter:
-    def __init__(self, pdf_path: Path):
-        self.fp = open(pdf_path, "wb")
-        self.fp.write(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
-        self.offsets = {}
-        self.page_ids = []
-        self.next_id = 3
-
-    def _write_obj(self, oid: int, body: bytes):
-        self.offsets[oid] = self.fp.tell()
-        self.fp.write(f"{oid} 0 obj\n".encode("ascii"))
-        self.fp.write(body)
-        self.fp.write(b"\nendobj\n")
-
-    def add_rgb_array(self, rgb: np.ndarray):
-        h, w, _ = rgb.shape
-        raw_rows = np.empty((h, 1 + w * 3), dtype=np.uint8)
-        raw_rows[:, 0] = 0
-        raw_rows[:, 1:] = rgb.reshape(h, w * 3)
-        z = zlib.compress(raw_rows.tobytes(), level=6)
-
-        im_id = self.next_id
-        ct_id = self.next_id + 1
-        pg_id = self.next_id + 2
-        self.next_id += 3
-
-        im_dict = (
-            f"<< /Type /XObject /Subtype /Image /Width {w} /Height {h} "
-            f"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode "
-            f"/DecodeParms << /Predictor 10 /Colors 3 /BitsPerComponent 8 /Columns {w} >> "
-            f"/Length {len(z)} >>\nstream\n"
-        ).encode("ascii") + z + b"\nendstream"
-        self._write_obj(im_id, im_dict)
-
-        pw, ph = w * 0.72, h * 0.72
-        ct = f"q {pw:.2f} 0 0 {ph:.2f} 0 0 cm /Im0 Do Q".encode("ascii")
-        self._write_obj(ct_id, f"<< /Length {len(ct)} >>\nstream\n".encode("ascii") + ct + b"\nendstream")
-        pg_body = (
-            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {pw:.2f} {ph:.2f}] "
-            f"/Resources << /XObject << /Im0 {im_id} 0 R >> >> /Contents {ct_id} 0 R >>"
-        ).encode("ascii")
-        self._write_obj(pg_id, pg_body)
-        self.page_ids.append(pg_id)
-
-    def close(self):
-        kids = " ".join(f"{pid} 0 R" for pid in self.page_ids)
-        self._write_obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
-        self._write_obj(2, f"<< /Type /Pages /Count {len(self.page_ids)} /Kids [{kids}] >>".encode("ascii"))
-        xref_pos = self.fp.tell()
-        max_id = self.next_id - 1
-        self.fp.write(f"xref\n0 {max_id + 1}\n0000000000 65535 f \n".encode("ascii"))
-        for oid in range(1, max_id + 1):
-            self.fp.write(f"{self.offsets[oid]:010d} 00000 n \n".encode("ascii"))
-        self.fp.write(f"trailer\n<< /Size {max_id + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"))
-        self.fp.close()
-
-
-def extract_pdf_images(pdf_path: Path) -> list:
-    data = pdf_path.read_bytes()
-    imgs = []
-    pos = 0
-    while True:
-        st_idx = data.find(b"stream", pos)
-        if st_idx < 0:
-            break
-        obj_start = data.rfind(b"obj", max(0, st_idx - 800), st_idx)
-        hdr_start = obj_start if obj_start >= 0 else data.rfind(b"<<", max(0, st_idx - 800), st_idx)
-        if hdr_start < 0:
-            pos = st_idx + 6
-            continue
-        hdr_b = data[hdr_start:st_idx]
-        if b"/Subtype /Image" not in hdr_b:
-            pos = st_idx + 6
-            continue
-        stream_start = st_idx + 6
-        if data[stream_start:stream_start + 2] == b"\r\n":
-            stream_start += 2
-        elif data[stream_start:stream_start + 1] in (b"\r", b"\n"):
-            stream_start += 1
-        hdr = hdr_b.decode("latin1", errors="ignore")
-        wm = re.search(r"/Width\s+(\d+)", hdr)
-        hm = re.search(r"/Height\s+(\d+)", hdr)
-        lm = re.search(r"/Length\s+(\d+)", hdr)
-        if not (wm and hm and lm):
-            pos = stream_start
-            continue
-        w, h, slen = int(wm.group(1)), int(hm.group(1)), int(lm.group(1))
-        raw_stream = data[stream_start:stream_start + slen]
-        pos = stream_start + slen
-        if b"/DCTDecode" in hdr_b:
-            imgs.append(Image.open(io.BytesIO(raw_stream)).convert("RGB"))
-            continue
-        if b"/FlateDecode" not in hdr_b:
-            continue
-        dec = zlib.decompress(raw_stream)
-        cs = re.search(r"/ColorSpace\s+/(\w+)", hdr)
-        n_comp = 1 if (cs and cs.group(1) == "DeviceGray") else 3
-        pm = re.search(r"/Predictor\s+(\d+)", hdr)
-        pred = int(pm.group(1)) if pm else 1
-        row_bytes = w * n_comp
-        if pred >= 10:
-            arr = np.frombuffer(dec, dtype=np.uint8, count=h * (1 + row_bytes)).reshape(h, 1 + row_bytes)
-            ftype = arr[:, 0]
-            pix = arr[:, 1:].copy()
-            if np.any(ftype != 0):
-                recon = pix.astype(np.int32)
-                for r in range(h):
-                    ft = ftype[r]
-                    if ft == 1:
-                        for c in range(n_comp, row_bytes):
-                            recon[r, c] = (recon[r, c] + recon[r, c - n_comp]) & 0xFF
-                    elif ft == 2 and r > 0:
-                        recon[r] = (recon[r] + recon[r - 1]) & 0xFF
-                pix = recon.astype(np.uint8)
-        else:
-            pix = np.frombuffer(dec, dtype=np.uint8, count=h * row_bytes).reshape(h, row_bytes)
-        mode = "L" if n_comp == 1 else "RGB"
-        imgs.append(Image.fromarray(pix.reshape(h, w) if n_comp == 1 else pix.reshape(h, w, 3), mode=mode).convert("RGB"))
-    return imgs
-
-
-# ----------------------------------------------------------------------------
-# GRID — bold square-module pattern (phone-camera friendly, 6 px modules)
-# ----------------------------------------------------------------------------
-MODULE_PX = 6                    # bold solid 6x6 px modules + 1px ink spread survive camera blur
-INK_SPREAD = 0                   # 6px modules alone are bold; no bleed into white neighbours
-MARKER_MOD = 12                  # larger 12x12 module concentric-square corner markers (camera robust)
-MARKER_MOAT = 4                  # white moat (modules) so blur/ink-spread never fuses marker with data
-GRID_MARGIN_MOD = 3
-HEADER_WORDS = 5
-HEADER_COPIES = 5                # 5x repeated header → majority vote repairs damaged geometry
-GRID_PREFERRED_N = 140           # ~840 px poster — normal phone camera can capture it
-GRID_HARD_N = 1000               # absolute ceiling for non-media payloads
-
-_SH32 = np.arange(32, dtype=np.uint32)[None, :]
-_POW32 = (np.uint32(1) << _SH32)
-
-
-def _words_to_bits(words: np.ndarray) -> np.ndarray:
-    w = np.asarray(words, dtype=np.uint32)
-    return ((w[:, None] >> _SH32) & np.uint32(1)).astype(np.uint8).ravel()
-
-
-def _bits_to_words(bits: np.ndarray) -> np.ndarray:
-    n = len(bits) // 32
-    b = bits[:n * 32].reshape(n, 32).astype(np.uint32)
-    return (b * _POW32).sum(axis=1).astype(np.uint32)
-
-
-def _grid_module_order(Nx: int, Ny: int):
-    moat = MARKER_MOD + MARKER_MOAT
-    for r in range(Ny):
-        for c in range(Nx):
-            corner = (r < moat or r >= Ny - moat) and (c < moat or c >= Nx - moat)
-            if not corner:
-                yield r, c
-
-
-def _grid_capacity_words(N: int) -> int:
-    total = N * N - 4 * (MARKER_MOD + MARKER_MOAT) * (MARKER_MOD + MARKER_MOAT)
-    return max(0, total - HEADER_WORDS * 32 * HEADER_COPIES) // 32
-
-
-def _grid_max_stream(N: int, chunk_id: int, red_pct: int) -> int:
-    dlen, _, _, g_per_chunk = CHUNK_SPECS[chunk_id]
-    avail = _grid_capacity_words(N) // g_per_chunk
-    lo, hi, best = 1, max(1, avail), 1
-    while lo <= hi:
-        mid = (lo + hi) // 2
-        blks = plan_rs_blocks(mid, red_pct)
-        if mid + sum(rb for _, rb in blks) <= avail:
-            best, lo = mid, mid + 1
-        else:
-            hi = mid - 1
-    return best * dlen
-
-
-def _grid_render(N: int, hdr_words: np.ndarray, data_words: np.ndarray) -> np.ndarray:
-    M = MODULE_PX
-    pad = GRID_MARGIN_MOD * M
-    W = H = N * M + 2 * pad
-    canvas = np.full((H, W), 255, dtype=np.uint8)
-    bits = np.concatenate([np.tile(_words_to_bits(hdr_words), HEADER_COPIES),
-                           _words_to_bits(data_words)])
-    for (r, c), bit in zip(_grid_module_order(N, N), bits):
-        if bit:
-            y0, x0 = pad + r * M, pad + c * M
-            canvas[y0:y0 + M, x0:x0 + M] = INK_BLACK
-    for r0, c0 in ((0, 0), (0, N - MARKER_MOD), (N - MARKER_MOD, 0), (N - MARKER_MOD, N - MARKER_MOD)):
-        y0, x0 = pad + r0 * M, pad + c0 * M
-        s = MARKER_MOD * M
-        canvas[y0:y0 + s, x0:x0 + s] = INK_BLACK
-        ring = 2 * M
-        core = max(M, (MARKER_MOD - 8) * M)
-        canvas[y0 + ring:y0 + s - ring, x0 + ring:x0 + s - ring] = 255
-        cc = (s - core) // 2
-        canvas[y0 + cc:y0 + cc + core, x0 + cc:x0 + cc + core] = INK_BLACK
-    if INK_SPREAD:
-        ink = ndimage.binary_dilation(canvas < 128, iterations=INK_SPREAD)
-        canvas[ink] = INK_BLACK
-    return np.dstack([canvas, canvas, canvas])
-
-
-def _ink_threshold(vals: np.ndarray) -> float:
-    """Widest internal gap between the two ink modes (robust to camera/thermal bloom skew)."""
-    v = np.sort(np.asarray(vals, dtype=np.float32).ravel())
-    if v.size < 24:
-        return 0.77
-    lo = int(v.size * 0.35)
-    hi = max(int(v.size * 0.60), lo + 2)
-    gaps = np.diff(v[lo:hi])
-    k = int(np.argmax(gaps)) + lo
-    return float(np.clip((v[k] + v[k + 1]) * 0.5, 0.25, 0.98))
-
-
-def _find_grid_markers(gray: np.ndarray, thr: float = None, min_px: int = 8,
-                       fill_lo: float = 0.62, fill_hi: float = 0.92,
-                       prefer_large: bool = False):
-    h, w = gray.shape
-    if thr is None:
-        thr = (float(np.percentile(gray, 2)) + float(np.percentile(gray, 98))) * 0.5
-    sb = gray < thr
-    lab, n = ndimage.label(sb, structure=np.ones((3, 3), dtype=bool))
-    if n < 4:
-        raise ValueError("GRID markers not found")
-    cands = []
-    for i, sl in enumerate(ndimage.find_objects(lab), start=1):
-        if sl is None:
-            continue
-        yy, xx = sl
-        bh, bw = yy.stop - yy.start, xx.stop - xx.start
-        if bw < min_px or bh < min_px or not (0.5 <= bw / bh <= 2.0):
-            continue
-        if bw * bh > 0.02 * h * w:  # markers are small; data blobs are not
-            continue
-        comp = lab[sl] == i
-        if not (fill_lo <= comp.sum() / float(bw * bh) <= fill_hi):
-            continue
-        ys, xs = np.nonzero(comp)
-        cands.append(dict(x=float(xs.mean()) + xx.start, y=float(ys.mean()) + yy.start,
-                          bw=bw, bh=bh))
-    if len(cands) < 4:
-        raise ValueError(f"Only {len(cands)} GRID marker candidates")
-    picked = []
-    reach = 0.30 * max(h, w)
-    for cx, cy in ((0, 0), (w, 0), (0, h), (w, h)):
-        near = [c for c in cands if math.hypot(c["x"] - cx, c["y"] - cy) <= reach] or cands
-        if prefer_large:
-            p = min(near, key=lambda c: (-c["bw"], (c["x"] - cx) ** 2 + (c["y"] - cy) ** 2))
-        else:
-            p = min(near, key=lambda c: (c["x"] - cx) ** 2 + (c["y"] - cy) ** 2)
-        picked.append(p)
-        cands.remove(p)
-    # A heavily rotated/blurred corner can fuse with data and be replaced by a
-    # small stray blob — infer that corner from the other three (parallelogram).
-    sizes = np.array([c["bw"] for c in picked], dtype=np.float32)
-    med = float(np.median(sizes))
-    bad = int(np.argmax(np.abs(sizes - med)))
-    if sizes[bad] < 0.72 * med or sizes[bad] > 1.45 * med:
-        good = [picked[i] for i in range(4) if i != bad]
-        X = {i: np.array([p["x"], p["y"]]) for i, p in zip([j for j in range(4) if j != bad], good)}
-        if bad == 0:
-            pos = X[1] + X[2] - X[3]
-        elif bad == 1:
-            pos = X[0] + X[3] - X[2]
-        elif bad == 2:
-            pos = X[0] + X[3] - X[1]
-        else:
-            pos = X[1] + X[2] - X[0]
-        picked[bad] = dict(x=float(pos[0]), y=float(pos[1]), bw=med * MARKER_MOD, bh=med * MARKER_MOD)
-    tl, tr, bl, br = picked
-    S = float(np.median([c["bw"] for c in picked])) / MARKER_MOD
-    return tl, tr, bl, br, S
-
-
-def _grid_homography(tl, tr, bl, br, N: int) -> np.ndarray:
-    h = MARKER_MOD * 0.5
-    a, b = h / N, (N - h) / N
-    uv = [(a, a), (b, a), (a, b), (b, b)]
-    return _solve_homography([
-        (uv[0][0], uv[0][1], tl["x"], tl["y"]),
-        (uv[1][0], uv[1][1], tr["x"], tr["y"]),
-        (uv[2][0], uv[2][1], bl["x"], bl["y"]),
-        (uv[3][0], uv[3][1], br["x"], br["y"]),
-    ])
-
-
-def _sample_grid_modules(gray: np.ndarray, H: np.ndarray, uv: np.ndarray,
-                         bg: float, fg: float, k: int = 5, step: float = 1.0) -> np.ndarray:
-    offs = (np.arange(k, dtype=np.float64) - (k - 1) / 2.0) / k * step
-    oy, ox = np.meshgrid(offs, offs, indexing="ij")
-    ox, oy = ox.ravel()[None, :], oy.ravel()[None, :]
-    u = np.asarray(uv)[:, 0:1] + ox
-    v = np.asarray(uv)[:, 1:2] + oy
-    den = H[6] * u + H[7] * v + 1.0
-    px = np.clip((H[0] * u + H[1] * v + H[2]) / den, 0.0, gray.shape[1] - 1.001)
-    py = np.clip((H[3] * u + H[4] * v + H[5]) / den, 0.0, gray.shape[0] - 1.001)
-    x0, y0 = np.floor(px).astype(np.int32), np.floor(py).astype(np.int32)
-    fx, fy = (px - x0).astype(np.float32), (py - y0).astype(np.float32)
-    vals = (gray[y0, x0] * (1 - fx) * (1 - fy) + gray[y0, x0 + 1] * fx * (1 - fy)
-            + gray[y0 + 1, x0] * (1 - fx) * fy + gray[y0 + 1, x0 + 1] * fx * fy).mean(axis=1)
-    return np.clip((bg - vals) / max(bg - fg, 24.0), 0.0, 1.0).astype(np.float32)
-
-
-def _find_camera_markers(gray: np.ndarray, fg: float, bg: float):
-    """Locate the four calibration markers with multiple threshold strategies."""
-    local = ndimage.uniform_filter(gray, size=max(31, int(min(gray.shape) * 0.06)) | 1)
-    local_norm = np.clip(128 + (gray - local) * 2.0, 0, 255)
-    attempts = (
-        ((fg + bg) * 0.5, 0.48, 0.92),
-        (_otsu_threshold(gray), 0.45, 0.94),
-        ((fg + bg) * 0.42, 0.42, 0.95),
-        ((fg + bg) * 0.58, 0.45, 0.94),
-        (128.0, 0.42, 0.95),
-    )
-    last = None
-    best = None
-    for source in (gray, local_norm):
-        for thr, lo, hi in attempts:
-            try:
-                found = _find_grid_markers(source, thr, fill_lo=lo, fill_hi=hi, prefer_large=True)
-                sizes = np.array([c["bw"] for c in found[:4]], dtype=np.float32)
-                dist = np.mean([math.hypot(c["x"] - cx, c["y"] - cy)
-                                for c, (cx, cy) in zip(found[:4],
-                                    ((0, 0), (gray.shape[1], 0), (0, gray.shape[0]),
-                                     (gray.shape[1], gray.shape[0])))])
-                score = float(np.median(sizes) - 2.0 * np.std(sizes) - 0.05 * dist)
-                if best is None or score > best[0]:
-                    best = (score, found)
-            except Exception as e:
-                last = e
-    if best is not None:
-        return best[1]
-    raise last
-
-
-def _decode_grid_page(img: Image.Image):
-    img = ImageOps.exif_transpose(img)
-    gray = np.asarray(img.convert("L"), dtype=np.float32)
-    fg, bg = float(np.percentile(gray, 2)), float(np.percentile(gray, 98))
-    tl, tr, bl, br, _ = _find_camera_markers(gray, fg, bg)
-    d_top = math.hypot(tr["x"] - tl["x"], tr["y"] - tl["y"])
-    d_left = math.hypot(bl["x"] - tl["x"], bl["y"] - tl["y"])
-    d = (d_top + d_left) * 0.5
-    # Marker bbox is unreliable after camera blur (its ring erodes to the core),
-    # so search a wide module-count range using only one cheap header copy.
-    n_lo = max(20, int(d / 30.0))
-    n_hi = min(GRID_HARD_N, int(d * 1.6))
-    info, H, order, N = None, None, None, None
-    for n_try in range(n_lo, n_hi + 1):
-        h_try = _grid_homography(tl, tr, bl, br, n_try)
-        ord_try = list(_grid_module_order(n_try, n_try))
-        hrc = np.array(ord_try[:HEADER_WORDS * 32 * HEADER_COPIES], dtype=np.int32)
-        if hrc.ndim != 2 or len(hrc) < HEADER_WORDS * 32 * HEADER_COPIES:
-            continue
-        uv = np.stack([(hrc[:, 1] + 0.5) / n_try, (hrc[:, 0] + 0.5) / n_try], axis=1)
-        ink = _sample_grid_modules(gray, h_try, uv, bg, fg, step=1.0 / n_try).reshape(HEADER_COPIES, -1)
-        for tv in (0.50, 0.60, 0.70, 0.78, 0.84, 0.88, 0.92, 0.96, _ink_threshold(ink)):
-            votes = (ink > tv).sum(axis=0)
-            cand = unpack_orbit_header(_bits_to_words((votes > HEADER_COPIES // 2).astype(np.uint8)))
-            if cand is not None and cand["Gx"] == n_try and cand["Gy"] == n_try:
-                info, H, order, N = cand, h_try, ord_try, n_try
-                break
-        if info is not None:
-            break
-    if info is None:
-        raise ValueError("GRID header not found or corrupted")
-
-    dlen, clen, ctot, g_per_chunk = CHUNK_SPECS[info["chunk_id"]]
-    blks = plan_rs_blocks(info["page_K"], info["red_pct"])
-    n_used = info["page_K"] + sum(rb for _, rb in blks)
-    n_words = n_used * g_per_chunk
-    d_rc = np.array(order[HEADER_WORDS * 32 * HEADER_COPIES:], dtype=np.int32)[:n_words * 32]
-    uv = np.stack([(d_rc[:, 1] + 0.5) / N, (d_rc[:, 0] + 0.5) / N], axis=1)
-    weights = _sample_grid_modules(gray, H, uv, bg, fg, step=1.0 / N).reshape(n_words, 32)
-    thresholds = (0.50, 0.60, 0.70, 0.78, 0.84, 0.88, 0.92, 0.96, _ink_threshold(weights))
-    last_err = None
-    for dthr in thresholds:
-        try:
-            gvals = _bits_to_words((weights > dthr).astype(np.uint8).ravel())
-            phys_valid = glyph32_to_valid_chunks(gvals, n_used, info["chunk_id"])
-            stride = coprime_stride(n_used)
-            perm_phys = (np.arange(n_used, dtype=np.int64) * stride) % n_used
-            inv_map = np.empty(n_used, dtype=np.int32)
-            inv_map[perm_phys] = np.arange(n_used, dtype=np.int64)
-            logical_valid = {int(inv_map[k]): v for k, v in phys_valid.items()}
-
-            src_out, src_off, par_off = [], 0, info["page_K"]
-            for kb, rb in blks:
-                blk_known, blk_map = {}, []
-                for j in range(kb):
-                    lg = src_off + j
-                    blk_map.append((j, lg))
-                    if lg in logical_valid:
-                        blk_known[j] = logical_valid[lg]
-                for j in range(rb):
-                    lg = par_off + j
-                    blk_map.append((kb + j, lg))
-                    if lg in logical_valid:
-                        blk_known[kb + j] = logical_valid[lg]
-                try:
-                    src_out.append(rs_decode_block(blk_known, kb, rb, dlen))
-                except ValueError:
-                    miss = [int(perm_phys[lg]) for bj, lg in blk_map if bj not in blk_known]
-                    rescued = _rescue_soft_chunks(gvals, weights, miss, info["chunk_id"],
-                                                  np.full(32, dthr, np.float32))
-                    for bj, lg in blk_map:
-                        pidx = int(perm_phys[lg])
-                        if pidx in rescued:
-                            blk_known[bj] = rescued[pidx]
-                            phys_valid[pidx] = rescued[pidx]
-                    src_out.append(rs_decode_block(blk_known, kb, rb, dlen))
-                src_off += kb
-                par_off += rb
-            return info, np.vstack(src_out).tobytes(), len(phys_valid), n_used
-        except ValueError as e:
-            last_err = e
-    raise last_err
-
-
-# ----------------------------------------------------------------------------
-# SIGIL-GLYPH physical layer — 16 printable symbols, 4 bits per glyph
-# ----------------------------------------------------------------------------
-import glyph_symbols as _gs  # structured symbol dictionary (independent module)
-
-GLYPH_PROFILE = "STANDARD"   # overridden by --profile / UI
-
-
-def _glyph_profile(name: str = None):
-    return _gs.PROFILES.get(name or GLYPH_PROFILE, _gs.PROFILES[GLYPH_PROFILE])
-
-
-def _glyph_order(N: int, prof):
-    return list(_gs.symbol_order(N, prof.marker_side, prof.moat))
-
-
-def _glyph_capacity_words(N: int, prof) -> int:
-    order = _glyph_order(N, prof)
-    return max(0, len(order) - 40 * prof.header_copies) // 8
-
-
-def _glyph_max_stream(N: int, chunk_id: int, red_pct: int, prof) -> int:
-    dlen, _, _, g_per_chunk = CHUNK_SPECS[chunk_id]
-    avail = _glyph_capacity_words(N, prof) // g_per_chunk
-    lo, hi, best = 1, max(1, avail), 1
-    while lo <= hi:
-        mid = (lo + hi) // 2
-        blks = plan_rs_blocks(mid, red_pct)
-        if mid + sum(rb for _, rb in blks) <= avail:
-            best, lo = mid, mid + 1
-        else:
-            hi = mid - 1
-    return best * dlen
-
-
-def _glyph_render(N: int, hdr_words: np.ndarray, data_words: np.ndarray, prof) -> np.ndarray:
-    bits = np.concatenate([np.tile(_words_to_bits(hdr_words), prof.header_copies),
-                           _words_to_bits(data_words)])
-    if len(bits) % _gs.BITS_PER_SYMBOL:
-        bits = np.concatenate([bits, np.zeros((-len(bits)) % _gs.BITS_PER_SYMBOL, dtype=np.uint8)])
-    symbols = _gs.bits_to_symbols(bits)
-    order = _glyph_order(N, prof)
-    return _gs.render_symbol_page(N, prof.cell_px, order[:len(symbols)], symbols,
-                                  prof.marker_side, prof.moat, prof.margin_cells)
-
-
-def _glyph_homography(tl, tr, bl, br, N: int, prof) -> np.ndarray:
-    a = (prof.marker_side * 0.5) / N
-    b = (N - prof.marker_side * 0.5) / N
-    return _solve_homography([
-        (a, a, tl["x"], tl["y"]), (b, a, tr["x"], tr["y"]),
-        (a, b, bl["x"], bl["y"]), (b, b, br["x"], br["y"]),
-    ])
-
-
-def _sample_symbol_cells(gray: np.ndarray, H: np.ndarray, uv: np.ndarray,
-                         bg: float, fg: float, n: int, k: int = 12) -> np.ndarray:
-    """Bilinearly sample k x k ink maps, one per glyph cell centre."""
-    offs = (np.arange(k, dtype=np.float64) - (k - 1) / 2.0) / k * (1.0 / n)
-    oy, ox = np.meshgrid(offs, offs, indexing="ij")
-    ox, oy = ox.ravel()[None, :], oy.ravel()[None, :]
-    u = np.asarray(uv)[:, 0:1] + ox
-    v = np.asarray(uv)[:, 1:2] + oy
-    den = H[6] * u + H[7] * v + 1.0
-    px = np.clip((H[0] * u + H[1] * v + H[2]) / den, 0.0, gray.shape[1] - 1.001)
-    py = np.clip((H[3] * u + H[4] * v + H[5]) / den, 0.0, gray.shape[0] - 1.001)
-    x0, y0 = np.floor(px).astype(np.int32), np.floor(py).astype(np.int32)
-    fx, fy = px - x0, py - y0
-    vals = (gray[y0, x0] * (1 - fx) * (1 - fy) + gray[y0, x0 + 1] * fx * (1 - fy)
-            + gray[y0 + 1, x0] * (1 - fx) * fy + gray[y0 + 1, x0 + 1] * fx * fy)
-    ink = np.clip((bg - vals) / max(bg - fg, 24.0), 0.0, 1.0)
-    return ink.reshape(-1, k, k).astype(np.float32)
-
-
-def _glyph_prototypes(k: int = 12):
-    small = []
-    for i in range(16):
-        im = Image.fromarray(_gs.render_glyph(i, 18))
-        small.append(1.0 - np.asarray(im.resize((k, k), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0)
-    return np.stack(small)
-
-
-def _decode_glyph_page(img: Image.Image, prof):
-    img = ImageOps.exif_transpose(img)
-    gray = np.asarray(img.convert("L"), dtype=np.float32)
-    fg, bg = float(np.percentile(gray, 2)), float(np.percentile(gray, 98))
-    tl, tr, bl, br, _ = _find_grid_markers(gray, (fg + bg) * 0.5,
-                                           min_px=max(8, int(prof.cell_px * 0.45)),
-                                           fill_lo=0.70, fill_hi=1.0, prefer_large=True)
-    d = 0.5 * (math.hypot(tr["x"] - tl["x"], tr["y"] - tl["y"])
-               + math.hypot(bl["x"] - tl["x"], bl["y"] - tl["y"]))
-    proto = _glyph_prototypes()
-    mbw = float(np.median([c["bw"] for c in (tl, tr, bl, br)]))
-    n_center = int(round(d / max(1.0, mbw / prof.marker_side) + prof.marker_side))
-    n_lo = max(20, n_center - 8)
-    n_hi = min(1000, n_center + 8)
-    info, H, order, N = None, None, None, None
-    for n_try in range(n_lo, n_hi + 1):
-        h_try = _glyph_homography(tl, tr, bl, br, n_try, prof)
-        ord_try = _glyph_order(n_try, prof)
-        hsym = ord_try[:40 * prof.header_copies]
-        uv = np.array([[(c + 0.5) / n_try, (r + 0.5) / n_try] for r, c in hsym])
-        cells = _sample_symbol_cells(gray, h_try, uv, bg, fg, n_try)
-
-        def _check(v):
-            c = unpack_orbit_header(_bits_to_words(_gs.symbols_to_bits(v)))
-            return c if (c is not None and c["Gx"] == n_try and c["Gy"] == n_try) else None
-
-        cand = None
-        for thr in (None, 0.40, 0.55, 0.70, 0.82):
-            rec = _gs.classify_cells(cells, proto, binarize=thr)
-            per_copy = np.array([[rec[j * 40 + i].symbol_id for i in range(40)]
-                                 for j in range(prof.header_copies)], dtype=np.uint8)
-            voted = np.zeros(40, dtype=np.uint8)
-            for i in range(40):
-                vals, cnt = np.unique(per_copy[:, i], return_counts=True)
-                voted[i] = vals[np.argmax(cnt)]
-            cand = _check(voted)
-            if cand is None:
-                # Single-symbol substitution repair for disagreeing copies.
-                for i in range(40):
-                    vals, cnt = np.unique(per_copy[:, i], return_counts=True)
-                    if len(vals) < 2 or cnt.max() - cnt[np.argsort(cnt)[-2]] > 1:
-                        continue
-                    alt = vals[np.argsort(cnt)[-2]]
-                    v = voted.copy()
-                    v[i] = alt
-                    cand = _check(v)
-                    if cand is not None:
-                        break
-            if cand is not None:
-                break
-        if cand is not None:
-            info, H, order, N = cand, h_try, ord_try, n_try
-            break
-    if info is None:
-        raise ValueError("GLYPH header not found or corrupted")
-
-    cid, red_pct, page_k = info["chunk_id"], info["red_pct"], info["page_K"]
-    blks = plan_rs_blocks(page_k, red_pct)
-    n_used = page_k + sum(rb for _, rb in blks)
-    n_words = n_used * CHUNK_SPECS[cid][3]
-    n_sym = n_words * 8
-    drc = order[40 * prof.header_copies:][:n_sym]
-    uv = np.array([[(c + 0.5) / N, (r + 0.5) / N] for r, c in drc])
-    cells = _sample_symbol_cells(gray, H, uv, bg, fg, N)
-    rec = _gs.classify_cells(cells, proto)
-    ids = np.array([r.symbol_id for r in rec], dtype=np.uint8)
-    conf = np.array([r.confidence for r in rec], dtype=np.float32)
-    gvals = _bits_to_words(_gs.symbols_to_bits(ids))
-    phys_valid = glyph32_to_valid_chunks(gvals, n_used, cid)
-    stride = coprime_stride(n_used)
-    perm_phys = (np.arange(n_used, dtype=np.int64) * stride) % n_used
-    inv_map = np.empty(n_used, dtype=np.int32)
-    inv_map[perm_phys] = np.arange(n_used, dtype=np.int64)
-    logical_valid = {int(inv_map[k]): v for k, v in phys_valid.items()}
-
-    src_out, src_off, par_off = [], 0, page_k
-    dlen = CHUNK_SPECS[cid][0]
-    for kb, rb in blks:
-        known, blk_map = {}, []
-        for j in range(kb):
-            lg = src_off + j
-            blk_map.append((j, lg))
-            if lg in logical_valid:
-                known[j] = logical_valid[lg]
-        for j in range(rb):
-            lg = par_off + j
-            blk_map.append((kb + j, lg))
-            if lg in logical_valid:
-                known[kb + j] = logical_valid[lg]
-        try:
-            src_out.append(rs_decode_block(known, kb, rb, dlen))
-        except ValueError:
-            miss = [int(perm_phys[lg]) for bj, lg in blk_map if bj not in known]
-            rescued = _rescue_soft_chunks(gvals, conf.reshape(-1, 32), miss, cid,
-                                          np.full(32, 0.025, np.float32))
-            for bj, lg in blk_map:
-                pidx = int(perm_phys[lg])
-                if pidx in rescued:
-                    known[bj] = rescued[pidx]
-                    phys_valid[pidx] = rescued[pidx]
-            src_out.append(rs_decode_block(known, kb, rb, dlen))
-        src_off += kb
-        par_off += rb
-    return info, np.vstack(src_out).tobytes(), len(phys_valid), n_used
-
-
-# ----------------------------------------------------------------------------
-# Encode Pipeline
-# ----------------------------------------------------------------------------
-def _single_page_max_stream(max_G: int, chunk_id: int, red_pct: int) -> int:
-    dlen, _, _, g_per_chunk = CHUNK_SPECS[chunk_id]
-    n_res = 16 + (20 if max_G >= 14 else 10)
-    avail = (max_G * max_G - n_res) // g_per_chunk
-    lo, hi = 1, max(1, avail)
-    best_k = 1
-    while lo <= hi:
-        mid = (lo + hi) // 2
-        blks = plan_rs_blocks(mid, red_pct)
-        if mid + sum(rb for _, rb in blks) <= avail:
-            best_k = mid
-            lo = mid + 1
-        else:
-            hi = mid - 1
-    return best_k * dlen
-
-
-def encode_file(src_path: Path, out_dir: Path, page_size: str = "balanced",
-                redundancy: float = 0.35, compress_images: bool = True,
-                img_target_bytes: int = 2100, vid_target_bytes: int = 120000,
-                progress_cb=None, make_pdf: bool = True, make_zip: bool = True,
-                profile: str = None):
-    """
-    Encode one file onto exactly one black-and-white page.
-
-    Pipeline: media pre-compression -> framing/CRC -> zlib/LZMA -> chunking ->
-    Cauchy Reed-Solomon + coprime interleaving -> physical symbols -> render.
-
-    `profile=None` uses the camera-optimised 1-bit GRID layer. Pass
-    COMPACT/STANDARD/HIGH_RELIABILITY for the 16-symbol glyph language.
-    Returns (page_paths, manifest); the manifest includes the SHA-256 of the
-    stored payload and is hard-limited to one page.
-    """
-    src_path = Path(src_path)
-    out_dir = Path(out_dir)
+# ---------------------------------------------------------------------------
+# Encoder
+# ---------------------------------------------------------------------------
+def _fit_page(stream_len: int, mode: int, target_red: int):
+    """Find smallest even grid N and strongest ECC tier that fits cleanly."""
+    for red in (target_red, *(t for t in reversed(ECC_TIERS) if t < target_red)):
+        blks = plan_rs_blocks(stream_len, red)
+        total_bytes = sum(kb + rb for kb, rb in blks)
+        N = ss.MIN_N
+        while N <= ss.MAX_N and ss.page_capacity_bytes(N, mode) < total_bytes:
+            N += 2
+        if N <= ss.MAX_N:
+            # Free ECC upgrade inside the ALREADY-allocated grid N (zero size penalty!)
+            best_red, best_blks, best_total = red, blks, total_bytes
+            cap_bytes = ss.page_capacity_bytes(N, mode)
+            max_auto = 100 if target_red <= 100 else 130
+            for up_red in ECC_TIERS:
+                if up_red <= red or up_red > max_auto:
+                    continue
+                up_blks = plan_rs_blocks(stream_len, up_red)
+                up_tot = sum(kb + rb for kb, rb in up_blks)
+                if up_tot <= cap_bytes:
+                    best_red, best_blks, best_total = up_red, up_blks, up_tot
+            return best_red, best_blks, best_total, N
+    raise ValueError("Payload too large for one SIGIL 4.0 page")
+
+
+def encode_file(
+    src_path: Path,
+    out_dir: Path,
+    compress_images: bool = True,
+    img_target_bytes: int = 2100,
+    vid_target_bytes: int = 120000,
+    progress_cb=None,
+    make_pdf: bool = True,
+    make_zip: bool = True,
+    cell_px: int | None = None,
+    mode: str | int = DEFAULT_MODE,
+    ecc: str | int = DEFAULT_ECC,
+):
+    """Encode any file onto one compact, high-density SIGIL 4.0 page."""
+    t0 = time.perf_counter()
+    src_path, out_dir = Path(src_path), Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-
-    max_G = PAGE_MAX_G.get(page_size, PAGE_MAX_G["balanced"])
-    red_pct = max(5, min(65, int(round(redundancy * 100))))
-    use_glyph = profile is not None
-    prof = _glyph_profile(profile) if use_glyph else None
-    if profile:
-        red_pct = max(5, min(65, int(round(prof.redundancy * 100))))
+    mode_id = ss.normalize_mode(mode)
+    target_red = normalize_ecc(ecc)
 
     raw_orig = src_path.read_bytes()
-    orig_bytes = len(raw_orig)
-    stored_name = src_path.name
-    media_compressed = False
+    raw, stored_name, media_compressed = raw_orig, src_path.name, False
     suf = src_path.suffix.lower()
-    is_image = suf in IMAGE_EXTS
-    is_video = suf in VIDEO_EXTS
 
-    raw = raw_orig
-    if compress_images and is_image and len(raw) > 900:
-        # Keep default AVIF target within the preferred one-page poster grid.
-        est_budget = _single_page_max_stream(SINGLE_PAGE_MAX_G, 1, red_pct) - 48
-        eff_target = img_target_bytes if img_target_bytes > 2100 else min(img_target_bytes, max(600, est_budget))
-        raw, stored_name, media_compressed = compress_image_smart(raw, src_path.name, target_bytes=eff_target)
+    if compress_images and suf in IMAGE_EXTS and len(raw) > 900:
+        raw, stored_name, media_compressed = compress_image_smart(raw, src_path.name, img_target_bytes)
 
-    def _pack_stream(data: bytes, name: str):
-        crc = crc32_bytes(data)
-        nb = name.encode("utf-8")[:240]
-        container = struct.pack("<H", len(nb)) + nb + struct.pack("<QI", len(data), crc) + data
-        comp, cid = _smart_compress(container)
-        return struct.pack("<I", len(comp)) + comp, cid, crc
+    container = _pack_container(raw, stored_name)
+    stream, comp_id = _smart_compress(container)
 
-    def _chunk_id_for(st: bytes) -> int:
-        if len(st) <= 1200:
-            return 0
-        if len(st) <= 12000:
-            return 1
-        return 2
-
-    stream, comp_id, raw_crc = _pack_stream(raw, stored_name)
-    chunk_id = _chunk_id_for(stream)
-    stream_len = len(stream)
-    file_id = crc32_bytes(stream)
-
-    # Videos: squeeze until the whole clip fits the preferred one-page GRID.
-    if compress_images and is_video and len(raw_orig) > vid_target_bytes:
-        cap = _glyph_max_stream(GRID_PREFERRED_N, 2, red_pct, prof) if use_glyph else _grid_max_stream(GRID_PREFERRED_N, 2, red_pct)
-        fit_target = min(vid_target_bytes, max(1200, cap - 64))
-        cand, cname, changed = compress_video_smart(raw_orig, src_path.name, target_bytes=fit_target)
+    if compress_images and suf in VIDEO_EXTS and len(raw_orig) > vid_target_bytes:
+        cand, cname, changed = compress_video_smart(raw_orig, src_path.name, vid_target_bytes)
         if changed:
             raw, stored_name, media_compressed = cand, cname, True
-            stream, comp_id, raw_crc = _pack_stream(raw, stored_name)
-            stream_len, chunk_id, file_id = len(stream), _chunk_id_for(stream), crc32_bytes(stream)
+            container = _pack_container(raw, stored_name)
+            stream, comp_id = _smart_compress(container)
 
-    dlen, _, _, g_per_chunk = CHUNK_SPECS[chunk_id]
+    stream_len = len(stream)
+    red_pct, blks, total_bytes, N = _fit_page(stream_len, mode_id, target_red)
+    eff_cell = ss.normalize_cell_px(cell_px, N, mode_id)
 
-    # ONE PAGE, ALWAYS — 4-bit SIGIL-GLYPH symbols instead of 1-bit modules.
-    N = 80 if use_glyph else 120
+    # Encode RS blocks
+    pos = 0
+    codewords = []
+    for kb, rb in blks:
+        block_msg = stream[pos:pos + kb]
+        if len(block_msg) < kb:
+            block_msg = block_msg + b"\x00" * (kb - len(block_msg))
+        codewords.append(rs_encode_block(block_msg, rb))
+        pos += kb
+    logical = np.frombuffer(b"".join(codewords), dtype=np.uint8)
+    assert len(logical) == total_bytes
 
-    def _cap(nn):
-        return _glyph_max_stream(nn, chunk_id, red_pct, prof) if use_glyph else _grid_max_stream(nn, chunk_id, red_pct)
+    # Coprime byte permutation across the entire grid
+    idx = np.arange(total_bytes, dtype=np.int64)
+    perm = (idx * coprime_stride(total_bytes)) % total_bytes
+    phys_bytes = logical[perm].tobytes()
 
-    while _cap(N) < stream_len and N < GRID_PREFERRED_N:
-        N += 4
-    while _cap(N) < stream_len and N < GRID_HARD_N:
-        N += 4
-    need_k = max(1, (stream_len + dlen - 1) // dlen)
-    if _cap(N) < need_k * dlen:
-        cap_kb = _cap(GRID_HARD_N) // 1024
-        raise ValueError(
-            f"Payload is {stream_len // 1024} KB but one page holds at most ~{cap_kb} KB "
-            f"at {red_pct}% redundancy. Compress the input more or lower --red."
-        )
-    Gx = Gy = N
-    blks = plan_rs_blocks(need_k, red_pct)
-    page_plans = [(Gx, Gy, need_k, sum(rb for _, rb in blks), blks, 0, stream_len)]
+    dtype_id = DATATYPES.get(suf, 0)
+    hdr_bits = pack_header(mode_id, comp_id, dtype_id, red_pct, N, stream_len)
+    data_mods = ss.bytes_to_modules(phys_bytes, mode_id)
+    rgb = ss.render_page(N, mode_id, hdr_bits, data_mods, cell_px=eff_cell)
 
-    total_pages = 1
+    fp = out_dir / "page_0000.png"
+    if mode_id == ss.MODE_MONO:
+        Image.fromarray(rgb[:, :, 0], mode="L").convert("1", dither=Image.Dither.NONE).save(fp, optimize=True)
+    else:
+        Image.fromarray(rgb, mode="RGB").save(fp, optimize=True)
+
     pdf = StreamingPDFWriter(out_dir / "codebook.pdf") if make_pdf else None
-    zf = zipfile.ZipFile(out_dir / "pages.zip", "w", compression=zipfile.ZIP_STORED) if make_zip else None
-
-    page_paths = []
-    t0 = time.perf_counter()
-    band_h = CHUNK_BAND_H[chunk_id]
-    for pi, (Gx, Gy, pk, pr, blks, off, take) in enumerate(page_plans):
-        chunk_bytes = stream[off:off + take]
-        pad = pk * dlen - len(chunk_bytes)
-        if pad:
-            chunk_bytes = chunk_bytes + b"\x00" * pad
-        src_arr = np.frombuffer(chunk_bytes, dtype=np.uint8).reshape(pk, dlen)
-
-        all_src, all_par = [], []
-        pos = 0
-        for kb, rb in blks:
-            sub = src_arr[pos:pos + kb]
-            all_src.append(sub)
-            all_par.append(rs_encode_block(sub, rb))
-            pos += kb
-        logical = np.vstack(all_src + all_par)
-        n_used = pk + pr
-
-        stride = coprime_stride(n_used)
-        idx = np.arange(n_used, dtype=np.int64)
-        inv_perm = np.empty(n_used, dtype=np.int32)
-        inv_perm[(idx * stride) % n_used] = idx
-        phys_chunks = logical[inv_perm]
-
-        data_vals32 = chunks_to_glyph32(phys_chunks, chunk_id)
-        hdr_vals32 = pack_orbit_header(comp_id, chunk_id, red_pct, Gx, Gy, pi, total_pages, pk, file_id)
-        rgb = _glyph_render(Gx, hdr_vals32, data_vals32, prof) if use_glyph else _grid_render(Gx, hdr_vals32, data_vals32)
-
-        fp = out_dir / f"page_{pi:04d}.png"
-        Image.fromarray(rgb).convert("1", dither=Image.Dither.NONE).save(fp, optimize=False)
-        page_paths.append(fp)
-
-        if pdf is not None:
-            pdf.add_rgb_array(rgb)
-        if zf is not None:
-            zf.write(fp, arcname=fp.name)
-        if progress_cb:
-            progress_cb(pi + 1, total_pages)
-
     if pdf is not None:
+        pdf.add_image(rgb[:, :, 0] if mode_id == ss.MODE_MONO else rgb)
         pdf.close()
-    if zf is not None:
-        zf.close()
+    if make_zip:
+        with zipfile.ZipFile(out_dir / "pages.zip", "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.write(fp, arcname=fp.name)
+    if progress_cb:
+        progress_cb(1, 1)
 
-    elapsed = time.perf_counter() - t0
-    gx0, gy0 = page_plans[0][0], page_plans[0][1]
-    cell = prof.cell_px if use_glyph else MODULE_PX
-    margin = prof.margin_cells if use_glyph else GRID_MARGIN_MOD
-    w0 = gx0 * cell + 2 * margin * cell
-    h0 = gy0 * cell + 2 * margin * cell
+    parity_bytes = total_bytes - stream_len
+    recovery_pct = round(100.0 * parity_bytes / max(total_bytes, 1), 1)
     manifest = dict(
-        format="SIGIL-ORBIT-GLYPH" if use_glyph else "SIGIL-ORBIT-GRID",
+        format=ss.FORMAT_NAME,
+        pattern=f"{ss.MODE_NAMES[mode_id].upper()}-{ss.BITS_PER_MODULE[mode_id]}BIT",
+        mode=ss.MODE_NAMES[mode_id],
+        bits_per_module=ss.BITS_PER_MODULE[mode_id],
+        version=VERSION,
         name=stored_name,
         orig_name=src_path.name,
-        orig_bytes=orig_bytes,
+        orig_bytes=len(raw_orig),
         payload_bytes=len(raw),
         stream_bytes=stream_len,
+        total_encoded_bytes=total_bytes,
         img_compressed=media_compressed,
-        compression=["raw", "zlib", "lzma"][comp_id],
+        compression=["raw", "deflate", "lzma2"][comp_id],
+        data_type=DATATYPE_NAMES[dtype_id],
+        total_bits=len(raw) * 8,
+        read_direction="serpentine-row-major",
         redundancy_pct=red_pct,
-        pages=total_pages,
-        first_grid=f"{gx0}x{gy0}",
-        first_px=f"{w0}x{h0}",
-        glyph_px=cell,
-        bits_per_glyph=4 if use_glyph else 1,
-        bytes_per_word=4,
-        pattern=f"GLYPH-{prof.name}" if use_glyph else "GRID-4PX",
-        profile=prof.name if use_glyph else None,
-        dpi=prof.dpi if use_glyph else None,
-        min_print_mm=prof.min_print_mm if use_glyph else None,
-        symbol_dictionary_size=16 if use_glyph else 1,
-        file_id=file_id,
+        parity_pct=round(100.0 * parity_bytes / max(stream_len, 1), 1),
+        damage_recovery_pct=recovery_pct,
+        header_copies=ss.header_copy_count(N),
+        anchor_count=len(ss.anchor_uvs(N)),
+        pages=1,
+        first_grid=f"{N}x{N}",
+        first_px=f"{rgb.shape[1]}x{rgb.shape[0]}",
+        cell_px=eff_cell,
+        mobile_ready=N <= MOBILE_MAX_GRID,
+        rs_blocks=len(blks),
+        source_bytes=stream_len,
+        parity_bytes=parity_bytes,
+        file_id=crc16_ccitt(stream),
         sha256=hashlib.sha256(raw).hexdigest(),
-        elapsed_s=round(elapsed, 3),
+        elapsed_s=round(time.perf_counter() - t0, 3),
     )
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    return page_paths, manifest
+    return [fp], manifest
 
 
-# ----------------------------------------------------------------------------
-# Scale-, Rotation-, Shadow-, & Thermal-Bleed-Invariant Decoder
-# ----------------------------------------------------------------------------
-def _otsu_threshold(gray: np.ndarray) -> float:
+# ---------------------------------------------------------------------------
+# Decoder — Bullseyes, Local Illumination, Color Calibration, Soft RS Repair
+# ---------------------------------------------------------------------------
+def _solve_otsu(gray: np.ndarray) -> float:
     g8 = np.clip(gray, 0, 255).astype(np.uint8)
     hist = np.bincount(g8.ravel(), minlength=256).astype(np.float64)
-    total = hist.sum(); s = np.dot(np.arange(256), hist)
-    wB = sumB = 0.0; best = -1.0; thr = 128.0
+    total = hist.sum()
+    if total == 0:
+        return 128.0
+    s = np.dot(np.arange(256), hist)
+    wB = sumB = 0.0
+    best, thr = -1.0, 128.0
     for i in range(256):
         wB += hist[i]
-        if not wB: continue
+        if not wB:
+            continue
         wF = total - wB
-        if not wF: break
+        if not wF:
+            break
         sumB += i * hist[i]
         v = wB * wF * (sumB / wB - (s - sumB) / wF) ** 2
-        if v > best: best, thr = v, float(i)
+        if v > best:
+            best, thr = v, float(i)
     return thr
 
 
-def _otsu_1d_float(vals: np.ndarray, lo: float = -0.1, hi: float = 1.6, fallback: float = 0.44) -> float:
-    """Bimodal minimum-density valley detector + Otsu fallback (robust under skewed thermal bloom)."""
-    if vals.size < 40 or float(vals.max() - vals.min()) < 0.25:
-        return fallback
-    nb = 85
-    hist, edges = np.histogram(np.clip(vals, lo, hi), bins=nb, range=(lo, hi))
+def _otsu_float(vals: np.ndarray, lo_clip: float = 0.20, hi_clip: float = 0.80) -> float:
+    v = np.clip(vals, 0.0, 1.0)
+    if len(v) < 8:
+        return 0.5
+    bins = 64
+    hist, edges = np.histogram(v, bins=bins, range=(0.0, 1.0))
+    hist = hist.astype(np.float64)
+    total = hist.sum()
+    if total <= 0:
+        return 0.5
     centers = 0.5 * (edges[:-1] + edges[1:])
-    m_lo_idx = int(np.argmax(hist * (centers < 0.65)))
-    m_hi_idx = int(np.argmax(hist * (centers >= 0.65)))
-    if m_hi_idx > m_lo_idx + 2:
-        sub = hist[m_lo_idx:m_hi_idx + 1]
-        min_v = int(sub.min())
-        tied = np.nonzero(sub <= max(min_v, 1))[0]
-        if len(tied):
-            splits = np.split(tied, np.where(np.diff(tied) != 1)[0] + 1)
-            longest = max(splits, key=len)
-            idx = m_lo_idx + int(round(0.5 * (longest[0] + longest[-1])))
-            return float(max(0.32, min(1.20, centers[idx])))
-    return fallback
+    s = float(np.dot(centers, hist))
+    wB = sumB = 0.0
+    vars_b = np.full(bins, -1.0, dtype=np.float64)
+    for i in range(bins):
+        wB += hist[i]
+        if not wB:
+            continue
+        wF = total - wB
+        if not wF:
+            break
+        sumB += centers[i] * hist[i]
+        vars_b[i] = wB * wF * (sumB / wB - (s - sumB) / wF) ** 2
+    best = float(vars_b.max())
+    if best <= 0.0:
+        return 0.5
+    # When crisp black/white leaves a flat valley, take the midpoint of tied max-variance bins
+    tied = np.nonzero(vars_b >= best * (1.0 - 1e-7))[0]
+    thr = float(centers[tied].mean())
+    return float(np.clip(thr, lo_clip, hi_clip))
 
 
-def _layer_otsu_thresholds(weights: np.ndarray, default_thr: float = 0.44) -> np.ndarray:
-    thrs = np.full(32, default_thr, dtype=np.float32)
-    for sl in LAYER_SLICES:
-        thrs[sl] = _otsu_1d_float(weights[:, sl].ravel(), fallback=default_thr)
-    return thrs
+def _norm_points(pts: np.ndarray):
+    c = pts.mean(axis=0)
+    d = np.sqrt(((pts - c) ** 2).sum(axis=1)).mean()
+    s = math.sqrt(2.0) / max(d, 1e-9)
+    T = np.array([[s, 0.0, -s * c[0]], [0.0, s, -s * c[1]], [0.0, 0.0, 1.0]])
+    ph = np.column_stack([pts, np.ones(len(pts))])
+    q = (T @ ph.T).T
+    return q[:, :2], T
 
 
-def _solve_homography(src_dst: list) -> np.ndarray:
-    A = np.zeros((8, 8), dtype=np.float64)
-    b = np.zeros(8, dtype=np.float64)
-    for k, (u, v, x, y) in enumerate(src_dst):
-        A[2 * k] = [u, v, 1.0, 0.0, 0.0, 0.0, -u * x, -v * x]; b[2 * k] = x
-        A[2 * k + 1] = [0.0, 0.0, 0.0, u, v, 1.0, -u * y, -v * y]; b[2 * k + 1] = y
-    return np.linalg.solve(A, b)
+def _fit_homography(src_dst: list):
+    pts = np.asarray(src_dst, dtype=np.float64)
+    if len(pts) < 4:
+        return None
+    sn, Ts = _norm_points(pts[:, :2])
+    dn, Td = _norm_points(pts[:, 2:])
+    A = []
+    for (u, v), (x, y) in zip(sn, dn):
+        A.append([u, v, 1.0, 0.0, 0.0, 0.0, -u * x, -v * x, -x])
+        A.append([0.0, 0.0, 0.0, u, v, 1.0, -u * y, -v * y, -y])
+    try:
+        _, _, vt = np.linalg.svd(np.asarray(A, dtype=np.float64))
+        h = vt[-1].reshape(3, 3)
+        H = np.linalg.inv(Td) @ h @ Ts
+    except np.linalg.LinAlgError:
+        return None
+    if abs(H[2, 2]) < 1e-12:
+        return None
+    H = H / H[2, 2]
+    return np.asarray(H[0].tolist() + H[1].tolist() + H[2].tolist(), dtype=np.float64)
 
 
-def _find_circular_anchors(gray: np.ndarray, thr=None):
+def _apply_h(H: np.ndarray, u: float, v: float) -> tuple[float, float]:
+    den = H[6] * u + H[7] * v + 1.0
+    if abs(den) < 1e-12:
+        return float("nan"), float("nan")
+    return ((H[0] * u + H[1] * v + H[2]) / den,
+            (H[3] * u + H[4] * v + H[5]) / den)
+
+
+def _local_illumination(gray: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Smooth local background (paper) and local foreground (ink) maps across the
+    image so shadows, flash glare, and uneven lighting normalize to [0, 1].
+    """
     h, w = gray.shape
-    max_dim = 1400
-    scale = min(1.0, max_dim / max(h, w))
+    ds = max(1, int(round(max(h, w) / 220.0)))
+    sh, sw = max(16, h // ds), max(16, w // ds)
+    small = np.asarray(
+        Image.fromarray(np.clip(gray, 0, 255).astype(np.uint8)).resize((sw, sh), Image.Resampling.BILINEAR),
+        dtype=np.float32,
+    )
+    k = max(11, int(round(min(sw, sh) * 0.14)) | 1)
+    bg_s = ndimage.gaussian_filter(ndimage.grey_dilation(small, size=(k, k)), sigma=k * 0.25)
+    fg_s = ndimage.gaussian_filter(ndimage.grey_erosion(small, size=(k, k)), sigma=k * 0.25)
+    bg = np.asarray(Image.fromarray(np.clip(bg_s, 0, 255).astype(np.uint8)).resize((w, h), Image.Resampling.BILINEAR), dtype=np.float32)
+    fg = np.asarray(Image.fromarray(np.clip(fg_s, 0, 255).astype(np.uint8)).resize((w, h), Image.Resampling.BILINEAR), dtype=np.float32)
+    return fg, bg
+
+
+def _find_circular_anchors(gray: np.ndarray, thr=None, win_frac: float = 0.08):
+    """Detect concentric bullseye anchors and estimate module pixel scale s_px."""
+    h, w = gray.shape
+    # Upsample compact images for crisp connected-component hole geometry
+    if max(h, w) < 1100:
+        scale = min(2.2, 1600.0 / max(h, w))
+    else:
+        scale = min(1.0, 4096.0 / max(h, w))
     sw, sh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
-    if scale < 1.0:
+    if abs(scale - 1.0) > 1e-3:
         gs = np.asarray(
             Image.fromarray(np.clip(gray, 0, 255).astype(np.uint8)).resize((sw, sh), Image.Resampling.BILINEAR),
             dtype=np.float32,
@@ -1587,335 +874,814 @@ def _find_circular_anchors(gray: np.ndarray, thr=None):
         gs = gray.astype(np.float32)
 
     if thr is None:
-        loc_mean = ndimage.uniform_filter(gs, size=max(31, int(round(min(sw, sh) * 0.06)) | 1))
-        sb = (loc_mean - gs) > 16.0
+        win = max(25, int(round(min(sw, sh) * win_frac)) | 1)
+        loc = ndimage.uniform_filter(gs, size=win)
+        sb = (loc - gs) > 15.0
     else:
         sb = gs < thr
-    lab, n = ndimage.label(sb, structure=np.ones((3, 3)))
-    if n < 4:
-        raise ValueError("Circular anchors not found")
 
+    lab, n = ndimage.label(sb, structure=np.ones((3, 3), dtype=bool))
+    if n < 3:
+        raise ValueError("Bullseye anchors not found")
+
+    ring_area_factor = math.pi * (ss.ANCHOR_OUT_R ** 2 - ss.ANCHOR_MID_R ** 2)
     cands = []
     for i, sl in enumerate(ndimage.find_objects(lab), start=1):
         if sl is None:
             continue
         yy, xx = sl
         bh, bw = yy.stop - yy.start, xx.stop - xx.start
-        if bw < 9 or bh < 9 or bw > sw * 0.4 or bh > sh * 0.4:
+        if bw < 8 or bh < 8 or bw > sw * 0.45 or bh > sh * 0.45:
             continue
-        if not (0.60 <= bw / bh <= 1.65):
+        if not (0.55 <= bw / bh <= 1.80):
             continue
         comp = lab[sl] == i
-        outer_area = int(comp.sum())
-        fill = outer_area / (bw * bh)
-        if not (0.28 <= fill <= 0.72):
+        outer = int(comp.sum())
+        fill = outer / float(bw * bh)
+        if not (0.20 <= fill <= 0.78):
             continue
-        # Restrict inner circle search inside central ring core so corner pixels outside the circle never pollute
-        y_in0, y_in1 = int(bh * 0.16), max(int(bh * 0.16) + 1, int(math.ceil(bh * 0.84)))
-        x_in0, x_in1 = int(bw * 0.16), max(int(bw * 0.16) + 1, int(math.ceil(bw * 0.84)))
-        inner_roi = sb[yy.start + y_in0:yy.start + y_in1, xx.start + x_in0:xx.start + x_in1] & (~comp[y_in0:y_in1, x_in0:x_in1])
-        inner_area = int(inner_roi.sum())
-        if inner_area < 3:
+        # Circular outer ring should not occupy all four extreme bbox corners
+        if comp[0, 0] and comp[0, -1] and comp[-1, 0] and comp[-1, -1]:
             continue
-        ratio = inner_area / outer_area
-        if not (0.05 <= ratio <= 0.55):
+        y0, y1 = int(bh * 0.14), max(int(bh * 0.14) + 1, int(math.ceil(bh * 0.86)))
+        x0, x1 = int(bw * 0.14), max(int(bw * 0.14) + 1, int(math.ceil(bw * 0.86)))
+        roi = sb[yy.start + y0:yy.start + y1, xx.start + x0:xx.start + x1] & (~comp[y0:y1, x0:x1])
+        inner = int(roi.sum())
+        if inner < 2:
             continue
-        iy, ix = np.nonzero(inner_roi)
-        ibw = int(ix.max() - ix.min() + 1)
-        ibh = int(iy.max() - iy.min() + 1)
-        if ibw == 0 or ibh == 0 or not (0.55 <= ibw / ibh <= 1.85) or inner_area / (ibw * ibh) < 0.50:
+        ratio = inner / float(outer)
+        if not (0.04 <= ratio <= 0.65):
             continue
-        icx, icy = float(ix.mean()) + x_in0, float(iy.mean()) + y_in0
-        if abs(icx - bw * 0.5) > 0.14 * bw or abs(icy - bh * 0.5) > 0.14 * bh:
+        iy, ix = np.nonzero(roi)
+        ibw, ibh = int(ix.max() - ix.min() + 1), int(iy.max() - iy.min() + 1)
+        if ibw == 0 or ibh == 0 or not (0.50 <= ibw / ibh <= 2.00) or inner / float(ibw * ibh) < 0.42:
+            continue
+        icx, icy = float(ix.mean()) + x0, float(iy.mean()) + y0
+        if abs(icx - bw * 0.5) > 0.18 * bw or abs(icy - bh * 0.5) > 0.18 * bh:
             continue
         cands.append(dict(
             x=(xx.start + icx + 0.5) / scale,
             y=(yy.start + icy + 0.5) / scale,
-            outer_area=outer_area / (scale * scale),
-            inner_area=inner_area / (scale * scale),
+            outer_area=outer / (scale * scale),
+            inner_area=inner / (scale * scale),
+            diam_px=0.5 * (bw + bh) / scale,
             ratio=ratio,
         ))
 
-    if len(cands) < 4:
-        raise ValueError(f"Only {len(cands)} circular anchors found (need 4)")
+    if len(cands) < 3:
+        raise ValueError(f"Only {len(cands)} bullseye candidates found (need >= 3)")
+
+    # Filter out smaller interior targets if present
+    if len(cands) > 4:
+        areas = sorted((c["outer_area"] for c in cands), reverse=True)
+        ref_area = float(np.median(areas[:min(4, len(areas))]))
+        filtered = [c for c in cands if c["outer_area"] >= 0.52 * ref_area]
+        if len(filtered) >= 3:
+            cands = filtered
 
     cands.sort(key=lambda c: -c["outer_area"])
-    pts = cands[:4]
+    cands = cands[:16]
+    # Outer diameter (2 * ANCHOR_OUT_R) is far less sensitive to threshold thickness bias than ring area
+    s_vals = [c["diam_px"] / (2.0 * ss.ANCHOR_OUT_R) for c in cands]
+    return cands, max(2.0, float(np.median(s_vals)))
 
-    tl = max(pts, key=lambda c: c["inner_area"] * (1.0 + c["ratio"]))
-    rest = [p for p in pts if p is not tl]
-    br = max(rest, key=lambda p: (p["x"] - tl["x"]) ** 2 + (p["y"] - tl["y"]) ** 2)
-    adj = [p for p in rest if p is not br]
-    va = np.array([adj[0]["x"] - tl["x"], adj[0]["y"] - tl["y"]])
-    vb = np.array([adj[1]["x"] - tl["x"], adj[1]["y"] - tl["y"]])
-    tr, bl = (adj[0], adj[1]) if (va[0] * vb[1] - va[1] * vb[0] > 0) else (adj[1], adj[0])
 
-    s_ests = [math.sqrt(tl["outer_area"] / (math.pi * (ANCHOR_TL_R ** 2 - 0.54 ** 2)))]
-    for p in (tr, bl, br):
-        s_ests.append(math.sqrt(p["outer_area"] / (math.pi * (ANCHOR_OUT_R ** 2 - 0.48 ** 2))))
-    S_px = float(np.median(s_ests))
+def _dist(a, b) -> float:
+    return math.hypot(a["x"] - b["x"], a["y"] - b["y"])
 
-    refined = []
-    s_full_ests = []
-    anchor_specs = [
-        (tl, 0.32, 0.54, ANCHOR_TL_R),
-        (tr, 0.22, 0.48, ANCHOR_OUT_R),
-        (bl, 0.22, 0.48, ANCHOR_OUT_R),
-        (br, 0.22, 0.48, ANCHOR_OUT_R),
-    ]
-    for p, r_in_u, r_mid_u, r_out_u in anchor_specs:
-        rad = max(6, int(round(r_in_u * S_px * 1.45)))
-        x0 = max(0, int(round(p["x"])) - rad)
-        y0 = max(0, int(round(p["y"])) - rad)
-        x1 = min(w, int(round(p["x"])) + rad + 1)
-        y1 = min(h, int(round(p["y"])) + rad + 1)
-        sub_g = gray[y0:y1, x0:x1]
-        l_thr = (float(np.percentile(sub_g, 5)) + float(np.percentile(sub_g, 95))) * 0.5
-        win = sub_g < l_thr
-        wlab, wn = ndimage.label(win, structure=np.ones((3, 3)))
-        best_c = None
-        if wn >= 1:
-            cx_l, cy_l = (x1 - x0) * 0.5, (y1 - y0) * 0.5
-            best_d = 1e9
-            for k, wsl in enumerate(ndimage.find_objects(wlab), start=1):
-                if wsl is None: continue
-                wy, wx = wsl
-                if wy.start == 0 or wx.start == 0 or wy.stop == y1 - y0 or wx.stop == x1 - x0:
+
+def _cross2(ax: float, ay: float, bx: float, by: float) -> float:
+    return ax * by - ay * bx
+
+
+def _pick_corner_quad(cands: list):
+    """Find best enclosing quadrilateral (4 corners) from bullseye candidates."""
+    if len(cands) < 4:
+        return None
+    # The true diagonal between opposite corners is near the max pairwise distance
+    pairs = []
+    for i in range(len(cands)):
+        for j in range(i + 1, len(cands)):
+            pairs.append((_dist(cands[i], cands[j]), i, j))
+    pairs.sort(reverse=True)
+    best = None
+    for diag, i0, j0 in pairs[:6]:
+        p0, p1 = cands[i0], cands[j0]
+        others = [cands[k] for k in range(len(cands)) if k not in (i0, j0)]
+        for ai in range(len(others)):
+            for bi in range(ai + 1, len(others)):
+                p, q = others[ai], others[bi]
+                dp, dq = _dist(p0, p), _dist(p0, q)
+                bp, bq = _dist(p1, p), _dist(p1, q)
+                if min(dp, dq, bp, bq) <= 0:
                     continue
-                ys, xs = np.nonzero(wlab == k)
-                if len(xs) < 2: continue
-                mx, my = float(xs.mean()), float(ys.mean())
-                d = (mx - cx_l) ** 2 + (my - cy_l) ** 2
-                if d < best_d:
-                    best_d = d
-                    best_c = (x0 + mx + 0.5, y0 + my + 0.5)
-        cx_f, cy_f = best_c if best_c else (p["x"], p["y"])
-        refined.append(dict(x=cx_f, y=cy_f))
-        f_rad = max(8, int(round((r_out_u + 0.10) * S_px)))
-        fx0, fy0 = max(0, int(round(cx_f)) - f_rad), max(0, int(round(cy_f)) - f_rad)
-        fx1, fy1 = min(w, int(round(cx_f)) + f_rad + 1), min(h, int(round(cy_f)) + f_rad + 1)
-        if fx1 > fx0 + 6 and fy1 > fy0 + 6:
-            f_sub = gray[fy0:fy1, fx0:fx1]
-            f_thr = (float(np.percentile(f_sub, 5)) + float(np.percentile(f_sub, 95))) * 0.5
-            f_area = float((f_sub < f_thr).sum())
-            denom = math.pi * (r_out_u ** 2 - r_mid_u ** 2 + r_in_u ** 2)
-            if f_area > 8:
-                s_full_ests.append(math.sqrt(f_area / denom))
-
-    if len(s_full_ests) >= 2:
-        S_px = float(np.median(s_full_ests))
-
-    return refined[0], refined[1], refined[2], refined[3], S_px
-
-
-def _sample_crest_patches(gray: np.ndarray, H: np.ndarray, uv_centers: np.ndarray) -> np.ndarray:
-    h, w = gray.shape
-    S = GLYPH_PX
-    offs = (np.arange(S, dtype=np.float64) - (S - 1) * 0.5) / S
-    oy, ox = np.meshgrid(offs, offs, indexing="ij")
-    ox = ox.ravel()[None, :]
-    oy = oy.ravel()[None, :]
-    n = len(uv_centers)
-    out = np.empty((n, S * S), dtype=np.float32)
-    batch = 512
-    for s in range(0, n, batch):
-        e = min(n, s + batch)
-        u = uv_centers[s:e, 0:1] + ox
-        v = uv_centers[s:e, 1:2] + oy
-        den = H[6] * u + H[7] * v + 1.0
-        px = np.clip((H[0] * u + H[1] * v + H[2]) / den - 0.5, 0.0, w - 1.001)
-        py = np.clip((H[3] * u + H[4] * v + H[5]) / den - 0.5, 0.0, h - 1.001)
-        x0 = np.floor(px).astype(np.int32)
-        y0 = np.floor(py).astype(np.int32)
-        fx = (px - x0).astype(np.float32)
-        fy = (py - y0).astype(np.float32)
-        out[s:e] = (
-            gray[y0, x0] * (1.0 - fx) * (1.0 - fy)
-            + gray[y0, x0 + 1] * fx * (1.0 - fy)
-            + gray[y0 + 1, x0] * (1.0 - fx) * fy
-            + gray[y0 + 1, x0 + 1] * fx * fy
-        )
+                sides = (dp, dq, bp, bq)
+                ratio = max(sides) / min(sides)
+                if ratio > 1.38:
+                    continue
+                cp = _cross2(p["x"] - p0["x"], p["y"] - p0["y"], p1["x"] - p0["x"], p1["y"] - p0["y"])
+                cq = _cross2(q["x"] - p0["x"], q["y"] - p0["y"], p1["x"] - p0["x"], p1["y"] - p0["y"])
+                if cp * cq >= 0:
+                    continue
+                cos1 = abs((p["x"] - p0["x"]) * (q["x"] - p0["x"]) + (p["y"] - p0["y"]) * (q["y"] - p0["y"])) / (dp * dq)
+                cos2 = abs((p["x"] - p1["x"]) * (q["x"] - p1["x"]) + (p["y"] - p1["y"]) * (q["y"] - p1["y"])) / (bp * bq)
+                if cos1 > 0.40 or cos2 > 0.40:
+                    continue
+                # Prefer largest enclosing square-like quad
+                score = (ratio - 1.0) + cos1 + cos2 - 0.15 * (diag / max(pairs[0][0], 1.0))
+                if best is None or score < best[0]:
+                    best = (score, p0, p1, p, q)
+    if best is None:
+        return None
+    _, p0, p1, p, q = best
+    if _cross2(p["x"] - p0["x"], p["y"] - p0["y"], q["x"] - p0["x"], q["y"] - p0["y"]) > 0:
+        c_cw = [p0, p, p1, q]  # TL -> TR -> BR -> BL cycle
+    else:
+        c_cw = [p0, q, p1, p]
+    # Rotate so largest inner core is tested first, plus the other 3 rotations as fallback
+    tl_rank = max(range(4), key=lambda k: c_cw[k]["inner_area"] * (1.0 + c_cw[k]["ratio"]))
+    out = []
+    for shift in (tl_rank, (tl_rank + 1) % 4, (tl_rank + 2) % 4, (tl_rank + 3) % 4):
+        tl, tr, br, bl = c_cw[shift], c_cw[(shift + 1) % 4], c_cw[(shift + 2) % 4], c_cw[(shift + 3) % 4]
+        out.append([(0, tl), (1, tr), (2, bl), (3, br)])
     return out
 
 
-def _build_orbit_homography(tl, tr, bl, br, Gx: int, Gy: int) -> np.ndarray:
-    auv = _anchor_uvs(Gx, Gy)
-    return _solve_homography([
-        (auv[0][0], auv[0][1], tl["x"], tl["y"]),
-        (auv[1][0], auv[1][1], tr["x"], tr["y"]),
-        (auv[2][0], auv[2][1], bl["x"], bl["y"]),
-        (auv[3][0], auv[3][1], br["x"], br["y"]),
-    ])
+_DIHEDRAL_8 = (
+    (0, 1, 2, 3, 4, 5, 6, 7),
+    (3, 2, 1, 0, 5, 4, 7, 6),
+    (1, 3, 0, 2, 7, 6, 4, 5),
+    (2, 0, 3, 1, 6, 7, 5, 4),
+    (2, 3, 0, 1, 5, 4, 6, 7),
+    (1, 0, 3, 2, 4, 5, 7, 6),
+)
+
+_ANCHOR_TMPL_8 = np.array([
+    (0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0),
+    (0.5, 0.0), (0.5, 1.0), (0.0, 0.5), (1.0, 0.5),
+], dtype=np.float64)
 
 
-def _normalize_patches_ink(patches: np.ndarray, global_bg: float, global_fg: float) -> np.ndarray:
-    min_span = max((global_bg - global_fg) * 0.20, 22.0)
-    l_bg = np.percentile(patches, 92, axis=1, keepdims=True).astype(np.float32)
-    l_fg = np.percentile(patches, 3, axis=1, keepdims=True).astype(np.float32)
-    scale = np.maximum(l_bg - l_fg, min_span)
-    return np.clip((l_bg - patches) / scale, 0.0, 1.0)
-
-
-def _decode_orbit_header(gray: np.ndarray, bg: float, fg: float, tl, tr, bl, br, Gx_est: int, Gy_est: int):
-    tol = max(4, min(14, int(round(max(Gx_est, Gy_est) * 0.12)) + 2))
-    offsets = [(dx, dy) for dx in range(-tol, tol + 1) for dy in range(-tol, tol + 1)]
-    offsets.sort(key=lambda d: (max(abs(d[0]), abs(d[1])), abs(d[0] - d[1]), abs(d[0]) + abs(d[1])))
-    pows32 = (np.uint32(1) << np.arange(32, dtype=np.uint32))[None, :]
-
-    # Prebuild 4+8+16+4 layer-bloom threshold profiles (clean screen -> mild blur -> extreme thermal bloom)
-    bloom_profiles = []
-    for a_in, a_m, a_o, a_c in [
-        (0.44, 0.44, 0.44, 0.44),
-        (0.64, 0.68, 0.62, 0.52),
-        (0.75, 0.85, 0.78, 0.61),
-        (0.82, 0.95, 0.85, 0.65),
-        (0.35, 0.35, 0.35, 0.35),
-    ]:
-        vec = np.empty((1, 32), dtype=np.float32)
-        vec[0, 0:4] = a_in; vec[0, 4:12] = a_m; vec[0, 12:28] = a_o; vec[0, 28:32] = a_c
-        bloom_profiles.append(vec)
-
-    for dx, dy in offsets:
-        Gx_t, Gy_t = Gx_est + dx, Gy_est + dy
-        if Gx_t < 10 or Gy_t < 5:
+def _match_candidates(projected: np.ndarray, cands: list, tol: float, tl, tl_idx: int):
+    used = {tl_idx}
+    matches = [(0, tl)]
+    errs = []
+    for ti in range(1, len(projected)):
+        px, py = projected[ti]
+        if not (math.isfinite(px) and math.isfinite(py)):
             continue
-        H = _build_orbit_homography(tl, tr, bl, br, Gx_t, Gy_t)
-        copies_rc, _ = orbit_grid_coords(Gx_t, Gy_t)
-        to_chk = copies_rc if (abs(dx) <= 2 and abs(dy) <= 2) else [copies_rc[0], copies_rc[-1]]
-        for grp in to_chk:
-            uv = rc_to_uv(np.array(grp, dtype=np.int32))
-            patches = _sample_crest_patches(gray, H, uv)
-            ink = _normalize_patches_ink(patches, bg, fg)
-            weights = ink[:, CREST_VALID_PX] @ PINV_32.T
-            for h_vec in bloom_profiles:
-                bits = (weights > h_vec).astype(np.uint32)
-                vals32 = (bits * pows32).sum(axis=1)
-                info = unpack_orbit_header(vals32)
-                if info is not None and info["Gx"] == Gx_t and info["Gy"] == Gy_t:
-                    return info
-    raise ValueError("SIGIL-ORBIT header not found or corrupted")
+        best = None
+        for j, c in enumerate(cands):
+            if j in used:
+                continue
+            d = math.hypot(c["x"] - px, c["y"] - py)
+            if d <= tol and (best is None or d < best[0]):
+                best = (d, j)
+        if best is not None:
+            matches.append((ti, cands[best[1]]))
+            used.add(best[1])
+            errs.append(best[0])
+    return matches, (float(np.mean(errs)) if errs else 0.0)
 
 
-def _decode_crest_page(img: Image.Image):
-    img = ImageOps.exif_transpose(img)
-    gray = np.asarray(img.convert("L"), dtype=np.float32)
-    fg = float(np.percentile(gray, 2))
-    bg = float(np.percentile(gray, 98))
-    thr_mid = (fg + bg) * 0.5
+def _layout_hypotheses(cands: list, s_px: float):
+    """Generate ordered (anchor_matches, s_px, n_est, err) hypotheses."""
+    out = []
+    quads = _pick_corner_quad(cands)
+    if quads is not None:
+        q0 = quads[0]
+        tl, tr, bl, _ = [c for _, c in q0]
+        d_top = _dist(tl, tr)
+        d_left = _dist(tl, bl)
+        n_est = int(round(0.5 * (d_top + d_left) / max(s_px, 2.0) + ss.ANCHOR_SIZE))
+        for q in quads:
+            out.append((q, s_px, n_est, 0.0))
 
+    n = len(cands)
+    if n == 3:
+        # 3-corner parallelogram fallback when 1 corner is destroyed on small grids (N < 44)
+        for ai in range(3):
+            a = cands[ai]
+            b, c = cands[(ai + 1) % 3], cands[(ai + 2) % 3]
+            db, dc = _dist(a, b), _dist(a, c)
+            if min(db, dc) <= 0:
+                continue
+            if not (0.72 <= db / dc <= 1.38):
+                continue
+            cos_a = abs((b["x"] - a["x"]) * (c["x"] - a["x"]) + (b["y"] - a["y"]) * (c["y"] - a["y"])) / (db * dc)
+            if cos_a > 0.38:
+                continue
+            d = {"x": b["x"] + c["x"] - a["x"], "y": b["y"] + c["y"] - a["y"]}
+            if _cross2(b["x"] - a["x"], b["y"] - a["y"], c["x"] - a["x"], c["y"] - a["y"]) < 0:
+                b, c = c, b
+            n_est = int(round(0.5 * (db + dc) / max(s_px, 2.0) + ss.ANCHOR_SIZE))
+            c_cw = [a, b, d, c]
+            for shift in range(4):
+                out.append((
+                    [(0, c_cw[shift]), (1, c_cw[(shift + 1) % 4]), (2, c_cw[(shift + 3) % 4]), (3, c_cw[(shift + 2) % 4])],
+                    s_px, n_est, 0.5,
+                ))
+        return out
+
+    if n < 4:
+        return out
+
+    max_dist = max(_dist(a, b) for i, a in enumerate(cands) for b in cands[i + 1:])
+    tol = max(3.5 * s_px, 0.035 * max_dist)
+    modes = (
+        ((1.0, 0.0), (0.0, 1.0)),
+        ((0.0, 1.0), (1.0, 0.0)),
+        ((0.5, 0.0), (0.0, 0.5)),
+        ((0.0, 0.5), (0.5, 0.0)),
+    )
+    seen = set()
+    dmg_out = []
+    for tl_idx, tl in enumerate(cands):
+        others = [j for j in range(n) if j != tl_idx]
+        for ai in range(len(others)):
+            for bi in range(ai + 1, len(others)):
+                a, b = cands[others[ai]], cands[others[bi]]
+                for ta, tb in modes:
+                    B = np.array([[a["x"] - tl["x"], b["x"] - tl["x"]],
+                                  [a["y"] - tl["y"], b["y"] - tl["y"]]], dtype=np.float64)
+                    A = np.array([[ta[0], tb[0]], [ta[1], tb[1]]], dtype=np.float64)
+                    if abs(np.linalg.det(A)) < 1e-6:
+                        continue
+                    M = B @ np.linalg.inv(A)
+                    sv = np.linalg.svd(M, compute_uv=False)
+                    if sv[1] <= 1e-6 or sv[0] / sv[1] > 1.85:
+                        continue
+                    proj = np.array([(tl["x"] + M[0, 0] * t[0] + M[0, 1] * t[1],
+                                      tl["y"] + M[1, 0] * t[0] + M[1, 1] * t[1])
+                                     for t in _ANCHOR_TMPL_8])
+                    matches, mean_err = _match_candidates(proj, cands, tol, tl, tl_idx)
+                    if len(matches) < 4:
+                        continue
+                    n_ests = []
+                    for ti, c in matches:
+                        t = _ANCHOR_TMPL_8[ti]
+                        norm = math.hypot(t[0], t[1])
+                        if norm > 0.10:
+                            n_ests.append(ss.ANCHOR_SIZE + _dist(tl, c) / (norm * max(s_px, 2.0)))
+                    n_est = int(round(float(np.median(n_ests)))) if n_ests else 0
+                    if not (ss.MIN_N - 6 <= n_est <= ss.MAX_N + 6):
+                        continue
+                    key = (tuple(sorted((ti, id(c)) for ti, c in matches)), n_est // 2)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    for perm in _DIHEDRAL_8:
+                        permuted = [(perm[ti], c) for ti, c in matches]
+                        tl_cand = next((c for ti, c in permuted if ti == 0), None)
+                        tl_score = (tl_cand["inner_area"] * (1.0 + tl_cand["ratio"])) if tl_cand is not None else 0.0
+                        dmg_out.append((permuted, s_px, n_est, mean_err, tl_score))
+    dmg_out.sort(key=lambda h: (-len(h[0]), -h[4], h[3]))
+    out.extend([(m, sp, ne, er) for m, sp, ne, er, _ in dmg_out[:96]])
+    return out
+
+
+def _sample_bilinear(arr: np.ndarray, px: np.ndarray, py: np.ndarray) -> np.ndarray:
+    h, w = arr.shape[:2]
+    pxc = np.clip(px, 0.0, w - 1.001)
+    pyc = np.clip(py, 0.0, h - 1.001)
+    x0 = np.floor(pxc).astype(np.int32)
+    y0 = np.floor(pyc).astype(np.int32)
+    fx = (pxc - x0).astype(np.float32)
+    fy = (pyc - y0).astype(np.float32)
+    if arr.ndim == 2:
+        return (
+            arr[y0, x0] * (1 - fx) * (1 - fy)
+            + arr[y0, x0 + 1] * fx * (1 - fy)
+            + arr[y0 + 1, x0] * (1 - fx) * fy
+            + arr[y0 + 1, x0 + 1] * fx * fy
+        )
+    fx = fx[:, None] if px.ndim == 1 else fx[..., None]
+    fy = fy[:, None] if py.ndim == 1 else fy[..., None]
+    return (
+        arr[y0, x0] * (1 - fx) * (1 - fy)
+        + arr[y0, x0 + 1] * fx * (1 - fy)
+        + arr[y0 + 1, x0] * (1 - fx) * fy
+        + arr[y0 + 1, x0 + 1] * fx * fy
+    )
+
+
+def _sample_module_centers(arr: np.ndarray, H: np.ndarray, rcs: np.ndarray, spread: float = 0.14) -> np.ndarray:
+    """Sample module centers (tight 5-point cross when spread > 0, or exact center when small)."""
+    u0 = np.asarray(rcs)[:, 1].astype(np.float64) + 0.5
+    v0 = np.asarray(rcs)[:, 0].astype(np.float64) + 0.5
+    if spread <= 0.0:
+        den = H[6] * u0 + H[7] * v0 + 1.0
+        px = (H[0] * u0 + H[1] * v0 + H[2]) / den
+        py = (H[3] * u0 + H[4] * v0 + H[5]) / den
+        return _sample_bilinear(arr, px, py)
+    offs = ((0.0, 0.0), (-spread, 0.0), (spread, 0.0), (0.0, -spread), (0.0, spread))
+    acc = None
+    for du, dv in offs:
+        u = u0 + du
+        v = v0 + dv
+        den = H[6] * u + H[7] * v + 1.0
+        px = (H[0] * u + H[1] * v + H[2]) / den
+        py = (H[3] * u + H[4] * v + H[5]) / den
+        s = _sample_bilinear(arr, px, py)
+        acc = s if acc is None else (acc + s)
+    return acc / float(len(offs))
+
+
+def _sample_ink_norm(gray: np.ndarray, fg_map: np.ndarray, bg_map: np.ndarray,
+                     H: np.ndarray, rcs: np.ndarray) -> np.ndarray:
+    """Sample locally normalized ink intensity in [0, 1] for module centers."""
+    u0 = np.asarray(rcs)[:, 1].astype(np.float64) + 0.5
+    v0 = np.asarray(rcs)[:, 0].astype(np.float64) + 0.5
+    offs = ((0.0, 0.0), (-0.12, 0.0), (0.12, 0.0), (0.0, -0.12), (0.0, 0.12))
+    acc = None
+    for du, dv in offs:
+        u = u0 + du
+        v = v0 + dv
+        den = H[6] * u + H[7] * v + 1.0
+        px = (H[0] * u + H[1] * v + H[2]) / den
+        py = (H[3] * u + H[4] * v + H[5]) / den
+        val = _sample_bilinear(gray, px, py)
+        fg = _sample_bilinear(fg_map, px, py)
+        bg = _sample_bilinear(bg_map, px, py)
+        ink = np.clip((bg - val) / np.maximum(bg - fg, 24.0), 0.0, 1.0)
+        acc = ink if acc is None else (acc + ink)
+    return (acc / float(len(offs))).astype(np.float32)
+
+
+def _read_header_at(gray: np.ndarray, fg_map: np.ndarray, bg_map: np.ndarray,
+                    H: np.ndarray, N: int):
+    """Read binary B&W header copies and validate independently via 24-bit CRC."""
+    hrc, _ = ss.page_order(N, ss.MODE_MONO)
+    ink = _sample_ink_norm(gray, fg_map, bg_map, H, hrc)
+    h_mask = ss._whiten_grid(hrc, 1)
+
+    n_copies = ss.header_copy_count(N)
+    # Try adaptive Otsu threshold first, then fixed 0.5 fallback
+    for thr in (_otsu_float(ink, 0.18, 0.85), 0.50):
+        bits = (ink > thr).astype(np.uint8) ^ h_mask
+        conf = np.clip(np.abs(ink - thr) / max(thr, 1.0 - thr, 0.15), 0.0, 1.0)
+        copies = bits.reshape(n_copies, ss.HEADER_BITS)
+        cconf = conf.reshape(n_copies, ss.HEADER_BITS)
+
+        valid: dict[tuple, int] = {}
+        for i in range(n_copies):
+            cand = unpack_header(copies[i])
+            if cand is not None and cand["N"] == N:
+                key = tuple(sorted(cand.items()))
+                valid[key] = valid.get(key, 0) + 1
+        if valid:
+            return dict(max(valid.items(), key=lambda kv: kv[1])[0])
+
+        # Soft-confidence majority vote across copies
+        voted = np.zeros(ss.HEADER_BITS, dtype=np.uint8)
+        for b in range(ss.HEADER_BITS):
+            score = 0.0
+            for k in range(n_copies):
+                w = float(cconf[k, b])
+                score += w if copies[k, b] else -w
+            voted[b] = 1 if score >= 0.0 else 0
+        cand = unpack_header(voted)
+        if cand is not None and cand["N"] == N:
+            return cand
+    return None
+
+
+def _refine_homography_with_interior(gray: np.ndarray, fg_map: np.ndarray, bg_map: np.ndarray,
+                                     H: np.ndarray, N: int, matches: list) -> np.ndarray:
+    """Use interior 3x3 targets (when N >= 76) to remove lens distortion residuals."""
+    targets = ss.interior_targets(N)
+    if not targets:
+        return H
+    uvs = ss.anchor_uvs(N)
+    pts = [(uvs[ti][0], uvs[ti][1], c["x"], c["y"]) for ti, c in matches if ti < len(uvs)]
+    # Estimate module size in px
+    x0, y0 = _apply_h(H, 0.0, 0.0)
+    x1, y1 = _apply_h(H, 1.0, 0.0)
+    mod_px = max(2.0, math.hypot(x1 - x0, y1 - y0))
+    rad = max(3, int(round(1.6 * mod_px)))
+    h, w = gray.shape
+
+    for cr, cc in targets:
+        px, py = _apply_h(H, cc + 0.5, cr + 0.5)
+        if not (rad + 2 <= px < w - rad - 2 and rad + 2 <= py < h - rad - 2):
+            continue
+        ix0, iy0 = int(round(px)) - rad, int(round(py)) - rad
+        ix1, iy1 = ix0 + 2 * rad + 1, iy0 + 2 * rad + 1
+        patch_g = gray[iy0:iy1, ix0:ix1]
+        patch_bg = bg_map[iy0:iy1, ix0:ix1]
+        patch_fg = fg_map[iy0:iy1, ix0:ix1]
+        ink = np.clip((patch_bg - patch_g) / np.maximum(patch_bg - patch_fg, 24.0), 0.0, 1.0)
+        # Skip erased/damaged target regions
+        if ink.mean() < 0.08 or ink.max() < 0.45:
+            continue
+        yy, xx = np.mgrid[iy0:iy1, ix0:ix1]
+        wsum = float(ink.sum())
+        if wsum > 1.0:
+            cx = float((xx * ink).sum() / wsum) + 0.5
+            cy = float((yy * ink).sum() / wsum) + 0.5
+            if math.hypot(cx - px, cy - py) <= 1.2 * mod_px:
+                pts.append((cc + 0.5, cr + 0.5, cx, cy))
+
+    if len(pts) > len(matches):
+        H2 = _fit_homography(pts)
+        if H2 is not None:
+            return H2
+    return H
+
+
+def _timing_phase_score(gray: np.ndarray, fg_map: np.ndarray, bg_map: np.ndarray,
+                        H: np.ndarray, N: int) -> float:
+    """Fast phase correlation against balanced even/odd perimeter timing border."""
+    tpos = ss.timing_positions(N)
+    if not tpos:
+        return 0.0
+    evens = [p for p in tpos if (p[0] + p[1]) % 2 == 0]
+    odds = [p for p in tpos if (p[0] + p[1]) % 2 == 1]
+    if not evens or not odds:
+        return 0.0
+    se = max(1, len(evens) // 24)
+    so = max(1, len(odds) // 24)
+    e_arr = np.array(evens[::se], dtype=np.int32)
+    o_arr = np.array(odds[::so], dtype=np.int32)
+    both = np.vstack([e_arr, o_arr])
+    ink = _sample_ink_norm(gray, fg_map, bg_map, H, both)
+    ne = len(e_arr)
+    return float(ink[:ne].mean() - ink[ne:].mean())
+
+
+def _read_code_page(gray: np.ndarray, fg_map: np.ndarray, bg_map: np.ndarray):
+    """Locate bullseyes across adaptive/global thresholds, fit homography, read header."""
+    fg_glob = float(np.percentile(gray, 2))
+    bg_glob = float(np.percentile(gray, 98))
+    attempts = [
+        (None, 0.08),
+        (None, 0.14),
+        ((fg_glob + bg_glob) * 0.5, 0.08),
+        (_solve_otsu(gray), 0.08),
+        (None, 0.04),
+    ]
     last_err = None
-    for thr in (thr_mid, _otsu_threshold(gray), None):
+    for thr, wf in attempts:
         try:
-            tl, tr, bl, br, S_px = _find_circular_anchors(gray, thr)
-            break
+            cands, s_px = _find_circular_anchors(gray, thr=thr, win_frac=wf)
         except Exception as e:
             last_err = e
+            continue
+        tried = set()
+        fallback_hdrs = []
+        for matches, _s, n_est, _err in _layout_hypotheses(cands, s_px):
+            margin_n = max(12, int(round(n_est * 0.24)))
+            n_lo = max(ss.MIN_N, (n_est - margin_n) & ~1)
+            n_hi = min(ss.MAX_N, (n_est + margin_n) & ~1)
+            scored_n = []
+            for N in range(n_lo, n_hi + 1, 2):
+                uvs = ss.anchor_uvs(N)
+                usable = [(ti, c) for ti, c in matches if ti < len(uvs)]
+                if len(usable) < 4:
+                    continue
+                key = (tuple(sorted((ti, round(c["x"], 1), round(c["y"], 1)) for ti, c in usable)), N)
+                if key in tried:
+                    continue
+                tried.add(key)
+                H = _fit_homography([(uvs[ti][0], uvs[ti][1], c["x"], c["y"]) for ti, c in usable])
+                if H is None:
+                    continue
+                t_score = _timing_phase_score(gray, fg_map, bg_map, H, N)
+                scored_n.append((t_score, -abs(N - n_est), N, H, usable))
+            scored_n.sort(reverse=True)
+            for t_score, _, N, H, usable in scored_n[:4]:
+                if t_score >= 0.12:
+                    info = _read_header_at(gray, fg_map, bg_map, H, N)
+                    if info is not None:
+                        H = _refine_homography_with_interior(gray, fg_map, bg_map, H, N, usable)
+                        return info, H
+                elif len(fallback_hdrs) < 16:
+                    fallback_hdrs.append((N, H, usable))
+        for N, H, usable in fallback_hdrs:
+            info = _read_header_at(gray, fg_map, bg_map, H, N)
+            if info is not None:
+                H = _refine_homography_with_interior(gray, fg_map, bg_map, H, N, usable)
+                return info, H
+    raise ValueError(f"SIGIL header not found or corrupted ({last_err})" if last_err else "SIGIL header not found or corrupted")
+
+
+def _classify_chroma_modules(
+    rgb: np.ndarray, H: np.ndarray, N: int, mode: int, drc: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Calibrate palette centroids from the on-code corner color swatches and
+    demodulate every data module using spatially interpolated centroids +
+    soft-margin confidence scores.
+    """
+    pal = ss.PALETTES[mode].astype(np.float32)
+    P = len(pal)
+    swatch_groups = ss.swatch_positions(N, mode)
+    x0, y0 = _apply_h(H, 0.0, 0.0)
+    x1, y1 = _apply_h(H, 1.0, 0.0)
+    mod_px = math.hypot(x1 - x0, y1 - y0)
+    sp = 0.0 if mod_px < 5.0 else 0.10
+
+    # Sample each corner's reference swatch RGB values
+    corner_cals: list[tuple[float, float, np.ndarray]] = []
+    all_palette_samples = [[] for _ in range(P)]
+    for grp in swatch_groups:
+        rcs = np.array([(r, c) for r, c, _ in grp], dtype=np.int32)
+        sampled = _sample_module_centers(rgb, H, rcs, spread=sp)
+        # Filter out erased / completely uniform damaged corner swatch groups
+        if len(sampled) >= 2 and float(sampled.std(axis=0).max()) < 18.0:
+            continue
+        if len(grp) == P:
+            # Verify rough white-vs-dark consistency before accepting corner
+            c_pts = np.zeros((P, 3), dtype=np.float32)
+            for (_, _, col_idx), col_rgb in zip(grp, sampled):
+                c_pts[col_idx] = col_rgb
+                all_palette_samples[col_idx].append(col_rgb)
+            luma_w = float(c_pts[0].mean())
+            ink_i = ss.INK_INDEX[mode]
+            luma_k = float(c_pts[ink_i].mean())
+            if luma_w - luma_k > 35.0:
+                cu = float(np.mean([c + 0.5 for _, c, _ in grp]))
+                cv = float(np.mean([r + 0.5 for r, _, _ in grp]))
+                corner_cals.append((cu, cv, c_pts))
+        else:
+            for (_, _, col_idx), col_rgb in zip(grp, sampled):
+                all_palette_samples[col_idx].append(col_rgb)
+
+    # Global robust median fallback centroids
+    glob_pal = pal.copy()
+    for ci in range(P):
+        if all_palette_samples[ci]:
+            glob_pal[ci] = np.median(np.stack(all_palette_samples[ci], axis=0), axis=0)
+
+    # Also drop any corner calibration that strongly disagrees with global median
+    healthy_cals = []
+    for cu, cv, c_pts in corner_cals:
+        if float(np.sqrt(((c_pts - glob_pal) ** 2).sum(axis=1)).max()) < 95.0:
+            healthy_cals.append((cu, cv, c_pts))
+
+    mod_rgb = _sample_module_centers(rgb, H, drc, spread=sp)  # (M, 3)
+
+    if len(healthy_cals) >= 2:
+        # Inverse-distance spatially interpolated palette per data module
+        du = drc[:, 1].astype(np.float32) + 0.5
+        dv = drc[:, 0].astype(np.float32) + 0.5
+        weights = []
+        cals = []
+        for cu, cv, c_pts in healthy_cals:
+            d2 = (du - cu) ** 2 + (dv - cv) ** 2 + (0.15 * N) ** 2
+            weights.append(1.0 / d2)
+            cals.append(c_pts)
+        w_arr = np.stack(weights, axis=1)  # (M, C)
+        w_arr /= w_arr.sum(axis=1, keepdims=True)
+        cal_arr = np.stack(cals, axis=0)  # (C, P, 3)
+        # local_pal[m, p, 3]
+        local_pal = np.einsum("mc,cpd->mpd", w_arr, cal_arr)
+        diff = mod_rgb[:, None, :] - local_pal  # (M, P, 3)
+    elif len(healthy_cals) == 1:
+        local_pal = healthy_cals[0][2]
+        diff = mod_rgb[:, None, :] - local_pal[None, :, :]
     else:
-        raise last_err
+        diff = mod_rgb[:, None, :] - glob_pal[None, :, :]
 
-    # Anchors sit at (1.0, 1.0) and (Gx - 1.0, Gy - 1.0) -> distance is (G - 2.0) * S_px
-    d_top = math.hypot(tr["x"] - tl["x"], tr["y"] - tl["y"])
-    d_left = math.hypot(bl["x"] - tl["x"], bl["y"] - tl["y"])
-    Gx_est = max(10, int(round(d_top / S_px + 2.0)))
-    Gy_est = max(5, int(round(d_left / S_px + 2.0)))
-
-    info = _decode_orbit_header(gray, bg, fg, tl, tr, bl, br, Gx_est, Gy_est)
-    Gx, Gy = info["Gx"], info["Gy"]
-    chunk_id = info["chunk_id"]
-    red_pct = info["red_pct"]
-    page_k = info["page_K"]
-    dlen, _, _, g_per_chunk = CHUNK_SPECS[chunk_id]
-
-    H = _build_orbit_homography(tl, tr, bl, br, Gx, Gy)
-    _, d_rc = orbit_grid_coords(Gx, Gy, band_h=CHUNK_BAND_H[chunk_id])
-    blks = plan_rs_blocks(page_k, red_pct)
-    page_r = sum(rb for _, rb in blks)
-    n_used = page_k + page_r
-    need_glyphs = n_used * g_per_chunk
-
-    uv = rc_to_uv(d_rc[:need_glyphs])
-    patches = _sample_crest_patches(gray, H, uv)
-    ink = _normalize_patches_ink(patches, bg, fg)
-    weights = ink[:, CREST_VALID_PX] @ PINV_32.T
-
-    # Self-calibrating per-layer Otsu thresholds adapt cleanly to both clean & thermal-bleed prints
-    layer_thrs = _layer_otsu_thresholds(weights, default_thr=info.get("hdr_thr", 0.44))
-    bits = (weights > layer_thrs[None, :]).astype(np.uint32)
-    pows32 = (np.uint32(1) << np.arange(32, dtype=np.uint32))[None, :]
-    raw_gvals = (bits * pows32).sum(axis=1)
-    gvals = raw_gvals ^ _cell_whiten_masks(d_rc[:need_glyphs])
-
-    phys_valid = glyph32_to_valid_chunks(gvals, n_used, chunk_id)
-
-    stride = coprime_stride(n_used)
-    inv_map = np.empty(n_used, dtype=np.int32)
-    l_arr = np.arange(n_used, dtype=np.int64)
-    perm_phys = (l_arr * stride) % n_used
-    inv_map[perm_phys] = l_arr
-    logical_valid = {int(inv_map[k]): v for k, v in phys_valid.items()}
-
-    src_out = []
-    src_off, par_off = 0, page_k
-    for kb, rb in blks:
-        blk_known = {}
-        blk_log_map = []
-        for j in range(kb):
-            lg = src_off + j
-            blk_log_map.append((j, lg))
-            if lg in logical_valid:
-                blk_known[j] = logical_valid[lg]
-        for j in range(rb):
-            lg = par_off + j
-            blk_log_map.append((kb + j, lg))
-            if lg in logical_valid:
-                blk_known[kb + j] = logical_valid[lg]
-        try:
-            src_out.append(rs_decode_block(blk_known, kb, rb, dlen))
-        except ValueError:
-            miss_phys = [int(perm_phys[lg]) for bj, lg in blk_log_map if bj not in blk_known]
-            rescued = _rescue_soft_chunks(gvals, weights, miss_phys, chunk_id, layer_thrs)
-            for bj, lg in blk_log_map:
-                pidx = int(perm_phys[lg])
-                if pidx in rescued:
-                    blk_known[bj] = rescued[pidx]
-                    phys_valid[pidx] = rescued[pidx]
-            src_out.append(rs_decode_block(blk_known, kb, rb, dlen))
-        src_off += kb
-        par_off += rb
-
-    return info, np.vstack(src_out).tobytes(), len(phys_valid), n_used
+    dists = np.sqrt((diff ** 2).sum(axis=2))  # (M, P)
+    order = np.argsort(dists, axis=1)
+    vals = order[:, 0].astype(np.uint8)
+    d1 = np.take_along_axis(dists, order[:, 0:1], axis=1)[:, 0]
+    d2 = np.take_along_axis(dists, order[:, 1:2], axis=1)[:, 0]
+    conf = np.clip((d2 - d1) / (d2 + d1 + 1e-6) * 2.2, 0.0, 1.0).astype(np.float32)
+    return vals, conf
 
 
 def decode_page_image(img: Image.Image):
-    """Try SIGIL-GLYPH profiles, then legacy GRID, then legacy crest pages."""
-    last = None
-    for pname in (_gs.PROFILE_CHOICES[1], _gs.PROFILE_CHOICES[0], _gs.PROFILE_CHOICES[2]):
-        try:
-            return _decode_glyph_page(img, _gs.PROFILES[pname])
-        except Exception as e:
-            last = e
-    try:
-        return _decode_grid_page(img)
-    except Exception as e:
-        last = e
-    return _decode_crest_page(img)
+    img = ImageOps.exif_transpose(img)
+    rgb_u8 = np.asarray(img.convert("RGB"), dtype=np.uint8)
+    rgb = rgb_u8.astype(np.float32)
+    gray = (0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]).astype(np.float32)
+    fg_map, bg_map = _local_illumination(gray)
+
+    info, H = _read_code_page(gray, fg_map, bg_map)
+    N = info["N"]
+    mode = info["mode"]
+    red_pct = info["ecc_pct"]
+    stream_len = info["stream_bytes"]
+    bps = ss.BITS_PER_MODULE[mode]
+
+    blks = plan_rs_blocks(stream_len, red_pct)
+    total_bytes = sum(kb + rb for kb, rb in blks)
+    need_mods = (total_bytes * 8 + bps - 1) // bps
+
+    _, drc = ss.page_order(N, mode)
+    if need_mods > len(drc):
+        raise ValueError("Header geometry exceeds page capacity")
+    target_rc = drc[:need_mods]
+
+    if mode == ss.MODE_MONO:
+        ink = _sample_ink_norm(gray, fg_map, bg_map, H, target_rc)
+        thr = _otsu_float(ink, 0.18, 0.85)
+        vals = (ink > thr).astype(np.uint8)
+        conf = np.where(
+            ink >= thr,
+            (ink - thr) / max(1.0 - thr, 0.15),
+            (thr - ink) / max(thr, 0.15),
+        )
+        conf = np.clip(conf, 0.0, 1.0).astype(np.float32)
+        signal_grid = ink
+    else:
+        vals, conf = _classify_chroma_modules(rgb, H, N, mode, target_rc)
+        signal_grid = vals.astype(np.float32)
+
+    # Spatial dead-zone erasure detector: intact whitened regions always vary locally,
+    # whereas erased/occluded patches (whiteout, ink spill, tape) are flat over 5x5 modules.
+    if len(target_rc) >= 48:
+        g_sig = np.zeros((N, N), dtype=np.float32)
+        g_msk = np.zeros((N, N), dtype=np.float32)
+        rr, cc = target_rc[:, 0], target_rc[:, 1]
+        g_sig[rr, cc] = signal_grid
+        g_msk[rr, cc] = 1.0
+        cnt = ndimage.uniform_filter(g_msk, size=5, mode="constant", cval=0.0) * 25.0
+        mean_s = ndimage.uniform_filter(g_sig, size=5, mode="constant", cval=0.0) * 25.0 / np.maximum(cnt, 1e-6)
+        mean_s2 = ndimage.uniform_filter(g_sig * g_sig, size=5, mode="constant", cval=0.0) * 25.0 / np.maximum(cnt, 1e-6)
+        loc_std = np.sqrt(np.maximum(mean_s2 - mean_s * mean_s, 0.0))
+        dead = (cnt >= 9.0) & (loc_std < 0.06)
+        if dead.any():
+            dead = ndimage.binary_dilation(dead, structure=np.ones((3, 3), dtype=bool))
+        conf[dead[rr, cc]] = 0.0
+
+    un = vals ^ ss._whiten_grid(target_rc, bps)
+    phys_bytes, phys_conf = ss.modules_to_bytes_and_conf(un, conf, mode, total_bytes)
+    phys_arr = np.frombuffer(phys_bytes, dtype=np.uint8)
+
+    stride = coprime_stride(total_bytes)
+    perm = (np.arange(total_bytes, dtype=np.int64) * stride) % total_bytes
+    logical_bytes = np.empty(total_bytes, dtype=np.uint8)
+    logical_conf = np.empty(total_bytes, dtype=np.float32)
+    logical_bytes[perm] = phys_arr
+    logical_conf[perm] = phys_conf
+
+    # Soft-erasure Reed-Solomon block decoding
+    src_parts = []
+    pos = 0
+    erased_blocks = 0
+    clean_blocks = 0
+    for kb, rb in blks:
+        nb = kb + rb
+        cw = logical_bytes[pos:pos + nb].tobytes()
+        cw_conf = logical_conf[pos:pos + nb]
+        if max(_rs_syndromes(list(cw), rb)) == 0:
+            clean_blocks += 1
+            src_parts.append(cw[:kb])
+        else:
+            src_parts.append(rs_decode_block_soft(cw, cw_conf, kb, rb))
+            erased_blocks += 1
+        pos += nb
+
+    stream = b"".join(src_parts)[:stream_len]
+    return info, stream, clean_blocks, len(blks), float(phys_conf.mean())
 
 
-def _collect_input_images(inputs: list) -> list:
+# ---------------------------------------------------------------------------
+# PDF Streaming Writer & Extractor (A4 100% scale)
+# ---------------------------------------------------------------------------
+class StreamingPDFWriter:
+    """Minimal PDF writer that fits each code page onto A4 without distortion."""
+
+    A4_W, A4_H = 595.276, 841.890
+    MARGIN = 28.0
+
+    def __init__(self, pdf_path: Path):
+        self.fp = open(pdf_path, "wb")
+        self.fp.write(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+        self.offsets, self.page_ids, self.next_id = {}, [], 3
+
+    def _write_obj(self, oid: int, body: bytes):
+        self.offsets[oid] = self.fp.tell()
+        self.fp.write(f"{oid} 0 obj\n".encode("ascii"))
+        self.fp.write(body)
+        self.fp.write(b"\nendobj\n")
+
+    def add_image(self, img: np.ndarray):
+        if img.ndim == 2:
+            h, w, nc = img.shape[0], img.shape[1], 1
+            rows = np.empty((h, 1 + w), dtype=np.uint8)
+            rows[:, 0] = 0
+            rows[:, 1:] = img.reshape(h, w)
+            colorspace = "/DeviceGray"
+        else:
+            h, w, nc = img.shape
+            rows = np.empty((h, 1 + w * nc), dtype=np.uint8)
+            rows[:, 0] = 0
+            rows[:, 1:] = img.reshape(h, w * nc)
+            colorspace = "/DeviceRGB"
+        z = zlib.compress(rows.tobytes(), level=6)
+        im_id, ct_id, pg_id = self.next_id, self.next_id + 1, self.next_id + 2
+        self.next_id += 3
+        im = (f"<< /Type /XObject /Subtype /Image /Width {w} /Height {h} "
+              f"/ColorSpace {colorspace} /BitsPerComponent 8 /Filter /FlateDecode "
+              f"/DecodeParms << /Predictor 10 /Colors {nc} /BitsPerComponent 8 /Columns {w} >> "
+              f"/Length {len(z)} >>\nstream\n").encode("ascii") + z + b"\nendstream"
+        self._write_obj(im_id, im)
+
+        avail_w = self.A4_W - 2 * self.MARGIN
+        avail_h = self.A4_H - 2 * self.MARGIN
+        scale = min(avail_w / w, avail_h / h)
+        draw_w, draw_h = w * scale, h * scale
+        x = (self.A4_W - draw_w) * 0.5
+        y = (self.A4_H - draw_h) * 0.5
+        ct = f"q {draw_w:.4f} 0 0 {draw_h:.4f} {x:.4f} {y:.4f} cm /Im0 Do Q".encode("ascii")
+        self._write_obj(ct_id, b"<< /Length " + str(len(ct)).encode() + b" >>\nstream\n" + ct + b"\nendstream")
+
+        pg = (f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {self.A4_W:.3f} {self.A4_H:.3f}] "
+              f"/Resources << /XObject << /Im0 {im_id} 0 R >> >> /Contents {ct_id} 0 R >>").encode("ascii")
+        self._write_obj(pg_id, pg)
+        self.page_ids.append(pg_id)
+
+    def close(self):
+        kids = " ".join(f"{p} 0 R" for p in self.page_ids)
+        self._write_obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+        self._write_obj(2, f"<< /Type /Pages /Count {len(self.page_ids)} /Kids [{kids}] >>".encode("ascii"))
+        xref = self.fp.tell()
+        mx = self.next_id - 1
+        self.fp.write(f"xref\n0 {mx + 1}\n0000000000 65535 f \n".encode("ascii"))
+        for oid in range(1, mx + 1):
+            self.fp.write(f"{self.offsets[oid]:010d} 00000 n \n".encode("ascii"))
+        self.fp.write(f"trailer\n<< /Size {mx + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode("ascii"))
+        self.fp.close()
+
+
+def extract_pdf_images(pdf_path: Path) -> list:
+    data = Path(pdf_path).read_bytes()
+    imgs, pos = [], 0
+    while True:
+        st = data.find(b"stream", pos)
+        if st < 0:
+            break
+        obj = data.rfind(b"obj", max(0, st - 800), st)
+        hdr_start = obj if obj >= 0 else data.rfind(b"<<", max(0, st - 800), st)
+        if hdr_start < 0:
+            pos = st + 6
+            continue
+        hb = data[hdr_start:st]
+        if b"/Subtype /Image" not in hb:
+            pos = st + 6
+            continue
+        ss0 = st + 6
+        if data[ss0:ss0 + 2] == b"\r\n":
+            ss0 += 2
+        elif data[ss0:ss0 + 1] in (b"\r", b"\n"):
+            ss0 += 1
+        hdr = hb.decode("latin1", errors="ignore")
+        wm, hm, lm = (re.search(r"/Width\s+(\d+)", hdr), re.search(r"/Height\s+(\d+)", hdr),
+                      re.search(r"/Length\s+(\d+)", hdr))
+        if not (wm and hm and lm):
+            pos = ss0
+            continue
+        w, h, slen = int(wm.group(1)), int(hm.group(1)), int(lm.group(1))
+        raw = data[ss0:ss0 + slen]
+        pos = ss0 + slen
+        if b"/DCTDecode" in hb:
+            imgs.append(Image.open(io.BytesIO(raw)).convert("RGB"))
+            continue
+        if b"/FlateDecode" not in hb:
+            continue
+        dec = zlib.decompress(raw)
+        cs = re.search(r"/ColorSpace\s+/(\w+)", hdr)
+        nc = 1 if (cs and cs.group(1) == "DeviceGray") else 3
+        pm = re.search(r"/Predictor\s+(\d+)", hdr)
+        pred = int(pm.group(1)) if pm else 1
+        rb = w * nc
+        if pred >= 10:
+            arr = np.frombuffer(dec, dtype=np.uint8, count=h * (1 + rb)).reshape(h, 1 + rb)
+            ft, pix = arr[:, 0], arr[:, 1:].copy()
+            if np.any(ft != 0):
+                rec = pix.astype(np.int32)
+                for r in range(h):
+                    if ft[r] == 1:
+                        for c in range(nc, rb):
+                            rec[r, c] = (rec[r, c] + rec[r, c - nc]) & 0xFF
+                    elif ft[r] == 2 and r > 0:
+                        rec[r] = (rec[r] + rec[r - 1]) & 0xFF
+                pix = rec.astype(np.uint8)
+        else:
+            pix = np.frombuffer(dec, dtype=np.uint8, count=h * rb).reshape(h, rb)
+        imgs.append(Image.fromarray(pix.reshape(h, w) if nc == 1 else pix.reshape(h, w, 3),
+                                    mode="L" if nc == 1 else "RGB").convert("RGB"))
+    return imgs
+
+
+# ---------------------------------------------------------------------------
+# Developer API
+# ---------------------------------------------------------------------------
+def _collect_inputs(inputs: list) -> list:
     items = []
     for p in inputs:
         p = Path(p)
         suf = p.suffix.lower()
         if suf == ".pdf":
-            imgs = extract_pdf_images(p)
-            if not imgs:
-                raise ValueError(f"No embedded code images found in PDF: {p.name}")
-            for im in imgs:
+            for im in extract_pdf_images(p):
                 items.append(("pdf", im))
         elif suf == ".zip":
-            with zipfile.ZipFile(p, "r") as zf:
-                names = sorted(n for n in zf.namelist() if n.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp")))
-                for nm in names:
+            with zipfile.ZipFile(p) as zf:
+                for nm in sorted(n for n in zf.namelist() if n.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp"))):
                     items.append((nm, Image.open(io.BytesIO(zf.read(nm))).convert("RGB")))
         else:
             items.append((p.name, Image.open(p).convert("RGB")))
@@ -1923,116 +1689,106 @@ def _collect_input_images(inputs: list) -> list:
 
 
 def decode_inputs(inputs: list, progress_cb=None, out_file_dir=None):
-    """
-    Decode PNG/JPG/PDF/ZIP inputs into the original file.
-
-    Accepts multiple pages of the same file_id, verifies every page CRC,
-    reconstructs erasures with Reed-Solomon, and refuses to guess damaged data.
-    Returns (name, bytes_or_output_path, stats).
-    """
     t0 = time.perf_counter()
-    images = _collect_input_images(inputs)
+    images = _collect_inputs(inputs)
     if not images:
         raise ValueError("No images found to decode")
-
-    pages = {}
-    fid = None
-    total_pages = None
-    comp_id = 0
-    ok_sum = tot_sum = 0
-
-    for i, (_, im) in enumerate(images):
-        info, pbytes, n_ok, n_tot = decode_page_image(im)
-        if fid is None:
-            fid = info["file_id"]
-            total_pages = info["total_pages"]
-            comp_id = info["comp"]
-        elif info["file_id"] != fid:
-            continue
-        pages[info["page_index"]] = pbytes
-        ok_sum += n_ok
-        tot_sum += n_tot
-        if progress_cb:
-            progress_cb(i + 1, len(images))
-
-    if len(pages) < total_pages:
-        missing = sorted(set(range(total_pages)) - set(pages))
-        raise ValueError(f"Missing {len(missing)} of {total_pages} page(s): {', '.join(str(m + 1) for m in missing[:10])}")
-
-    stream = b"".join(pages[i] for i in range(total_pages))
-    comp_len = struct.unpack_from("<I", stream, 0)[0]
-    container = _smart_decompress(stream[4:4 + comp_len], comp_id)
-
-    nlen = struct.unpack_from("<H", container, 0)[0]
-    name = container[2:2 + nlen].decode("utf-8", errors="replace")
-    raw_len, raw_crc = struct.unpack_from("<QI", container, 2 + nlen)
-    off = 2 + nlen + 12
-    raw = container[off:off + raw_len]
-    if crc32_bytes(raw) != raw_crc:
-        raise ValueError("CRC32 mismatch on reconstructed file")
-
-    elapsed = time.perf_counter() - t0
-    suf_out = Path(name).suffix.lower()
-    is_text = suf_out in TEXT_EXTS
+    info, stream, clean_blks, total_blks, mean_conf = decode_page_image(images[0][1])
+    container = _smart_decompress(stream, info["comp"])
+    name, raw = _unpack_container(container)
+    suf = Path(name).suffix.lower()
+    blks = plan_rs_blocks(info["stream_bytes"], info["ecc_pct"])
+    total_bytes = sum(kb + rb for kb, rb in blks)
+    parity = total_bytes - info["stream_bytes"]
     stats = dict(
         name=name,
         bytes=len(raw),
-        pages=total_pages,
-        chunks_ok=ok_sum,
-        chunks_total=tot_sum,
-        elapsed_s=round(elapsed, 3),
+        pages=1,
+        mode=ss.MODE_NAMES[info["mode"]],
+        bits_per_module=ss.BITS_PER_MODULE[info["mode"]],
+        blocks_clean=clean_blks,
+        blocks_total=total_blks,
+        mean_confidence=round(mean_conf, 4),
+        elapsed_s=round(time.perf_counter() - t0, 3),
         sha256=hashlib.sha256(raw).hexdigest(),
-        is_image=suf_out in IMAGE_EXTS,
-        is_video=suf_out in VIDEO_EXTS,
-        is_text=is_text,
+        is_image=suf in IMAGE_EXTS,
+        is_video=suf in VIDEO_EXTS,
+        is_text=suf in TEXT_EXTS,
+        data_type=DATATYPE_NAMES.get(info["dtype"], "binary"),
+        total_bits=len(raw) * 8,
+        read_direction="serpentine-row-major",
+        redundancy_pct=info["ecc_pct"],
+        damage_recovery_pct=round(100.0 * parity / max(total_bytes, 1), 1),
+        header_copies=ss.header_copy_count(info["N"]),
+        anchor_count=len(ss.anchor_uvs(info["N"])),
     )
-    if is_text and len(raw) <= 2_000_000:
-        # Show the ENTIRE recovered text in one box (not truncated at 64 KB)
+    if stats["is_text"] and len(raw) <= 2_000_000:
         stats["text_preview"] = raw.decode("utf-8", errors="replace")
     if out_file_dir is not None:
-        out_path = Path(out_file_dir) / name
-        out_path.write_bytes(raw)
-        return name, out_path, stats
+        out = Path(out_file_dir) / name
+        out.write_bytes(raw)
+        return name, out, stats
     return name, raw, stats
 
 
-# ----------------------------------------------------------------------------
-# Developer API (stable, documented entry points)
-# ----------------------------------------------------------------------------
 def decode_image(img: Image.Image) -> dict:
-    """
-    Decode a single PIL image and return a structured result.
-
-    Result keys: name, data (bytes), sha256, verified, chunks_ok, chunks_total,
-    info (header dictionary). A CRC failure raises ValueError; nothing is guessed.
-    """
-    info, pbytes, n_ok, n_tot = decode_page_image(img)
-    comp_len = struct.unpack_from("<I", pbytes, 0)[0]
-    container = _smart_decompress(pbytes[4:4 + comp_len], info["comp"])
-    nlen = struct.unpack_from("<H", container, 0)[0]
-    name = container[2:2 + nlen].decode("utf-8", errors="replace")
-    raw_len, raw_crc = struct.unpack_from("<QI", container, 2 + nlen)
-    off = 2 + nlen + 12
-    data = container[off:off + raw_len]
-    verified = crc32_bytes(data) == raw_crc
-    if not verified:
-        raise ValueError("CRC32 mismatch on reconstructed file")
+    info, stream, clean_blks, total_blks, mean_conf = decode_page_image(img)
+    container = _smart_decompress(stream, info["comp"])
+    name, data = _unpack_container(container)
     return dict(
         name=name,
         data=data,
         sha256=hashlib.sha256(data).hexdigest(),
-        verified=verified,
-        chunks_ok=int(n_ok),
-        chunks_total=int(n_tot),
+        verified=True,
+        blocks_clean=int(clean_blks),
+        blocks_total=int(total_blks),
+        mean_confidence=round(mean_conf, 4),
         info=dict(info),
     )
 
 
-def encode_bytes(data: bytes, name: str, out_dir: Path, **kwargs) -> tuple[list[Path], dict]:
-    """
-    Encode a byte payload with a logical file name. Convenience wrapper around
-    encode_file for API users; returns (page_paths, manifest).
-    """
+def inspect_page(img: Image.Image) -> dict:
+    """Read only the B&W binary header copies without decoding payload."""
+    img = ImageOps.exif_transpose(img)
+    rgb = np.asarray(img.convert("RGB"), dtype=np.float32)
+    gray = (0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]).astype(np.float32)
+    fg_map, bg_map = _local_illumination(gray)
+    info, H = _read_code_page(gray, fg_map, bg_map)
+    N = info["N"]
+    x0, y0 = _apply_h(H, 0.0, 0.0)
+    x1, y1 = _apply_h(H, 1.0, 0.0)
+    x2, y2 = _apply_h(H, 0.0, 1.0)
+    cell = int(round(0.5 * (math.hypot(x1 - x0, y1 - y0) + math.hypot(x2 - x0, y2 - y0))))
+    blks = plan_rs_blocks(info["stream_bytes"], info["ecc_pct"])
+    tot = sum(kb + rb for kb, rb in blks)
+    parity = tot - info["stream_bytes"]
+    return dict(
+        version=__version__,
+        format=ss.FORMAT_NAME,
+        header_version=VERSION,
+        mode=ss.MODE_NAMES[info["mode"]],
+        bits_per_module=ss.BITS_PER_MODULE[info["mode"]],
+        data_type=DATATYPE_NAMES.get(info["dtype"], "binary"),
+        stream_bytes=info["stream_bytes"],
+        grid=f"{N}x{N}",
+        modules=N * N,
+        page_px=f"{gray.shape[1]}x{gray.shape[0]}",
+        cell_px=cell,
+        anchor_count=len(ss.anchor_uvs(N)),
+        header_copies=ss.header_copy_count(N),
+        read_direction="serpentine-row-major",
+        redundancy_pct=info["ecc_pct"],
+        parity_pct=round(100.0 * parity / max(info["stream_bytes"], 1), 1),
+        damage_recovery_pct=round(100.0 * parity / max(tot, 1), 1),
+        rs_blocks=len(blks),
+        source_bytes=info["stream_bytes"],
+        parity_bytes=parity,
+        mobile_ready=N <= MOBILE_MAX_GRID,
+        compression=["raw", "deflate", "lzma2"][info["comp"] & 3],
+    )
+
+
+def encode_bytes(data: bytes, name: str, out_dir: Path, **kwargs):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     src = out / (Path(name).name or "payload.bin")
@@ -2040,74 +1796,62 @@ def encode_bytes(data: bytes, name: str, out_dir: Path, **kwargs) -> tuple[list[
     return encode_file(src, out, **kwargs)
 
 
-# ----------------------------------------------------------------------------
-# Self-Test Suite (Including Thermal Printer Receipt Bleed Simulation!)
-# ----------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Self test
+# ---------------------------------------------------------------------------
 def selftest():
     from PIL import ImageFilter
+    d = Path(tempfile.mkdtemp(prefix="sigil4_"))
+    print("Running SIGIL 4.0 selftest in", d)
 
-    d = Path(tempfile.mkdtemp(prefix="sigilorbit_"))
-    print("Running SIGIL-ORBIT selftest in", d)
+    # 1. Tiny text check (must be compact!)
+    t_path = d / "hello.txt"
+    t_path.write_text("https://sigil.dev/hello-world", encoding="utf-8")
+    p_tiny, m_tiny = encode_file(t_path, d / "tiny", mode="chroma4", ecc="balanced")
+    _, b_tiny, st_tiny = decode_inputs(p_tiny)
+    assert b_tiny == t_path.read_bytes()
+    print(f"  [PASS] Short URL (29 B) -> {m_tiny['mode']} {m_tiny['first_grid']} ({m_tiny['first_px']} px, {m_tiny['redundancy_pct']}% ECC)")
 
-    # 1. 2,000 B random -> flush corner Crest code (zero wasted border space!)
-    data1 = os.urandom(2000)
-    p1 = d / "crest2k.bin"
-    p1.write_bytes(data1)
-    paths1, man1 = encode_file(p1, d / "out1", page_size="balanced")
-    n1, b1, st1 = decode_inputs(paths1)
-    assert b1 == data1 and n1 == "crest2k.bin"
-    print(f"  [PASS] 2,000 B GRID: {man1['first_grid']} modules ({man1['first_px']} px, 1-bit B&W), dec {st1['elapsed_s']}s")
+    # 2. 2KB binary in all 3 modes
+    data2 = os.urandom(2000)
+    b_path = d / "blob.bin"
+    b_path.write_bytes(data2)
+    for m_name in ("chroma4", "chroma8", "mono"):
+        ps, man = encode_file(b_path, d / f"out_{m_name}", mode=m_name, ecc="balanced")
+        _, out_b, _ = decode_inputs(ps)
+        assert out_b == data2
+        print(f"  [PASS] 2000 B [{m_name}] -> {man['first_grid']} ({man['first_px']} px, {man['damage_recovery_pct']}% erasure cap)")
 
-    # 2. Photo pre-compression -> AVIF -> single thermal-safe card + PDF decode
-    rng = np.random.default_rng(7)
-    arr = np.zeros((360, 640, 3), dtype=np.uint8)
-    yy, xx = np.mgrid[0:360, 0:640]
-    arr[..., 0] = ((xx * 255 // 640) + rng.integers(0, 20, (360, 640))).clip(0, 255).astype(np.uint8)
-    arr[..., 1] = ((yy * 255 // 360) + rng.integers(0, 20, (360, 640))).clip(0, 255).astype(np.uint8)
-    arr[..., 2] = (128 + 50 * np.sin(xx / 25.0) * np.cos(yy / 25.0)).clip(0, 255).astype(np.uint8)
-    p_img = d / "photo.png"
-    Image.fromarray(arr).save(p_img)
-    _, man2 = encode_file(p_img, d / "out2", compress_images=True, img_target_bytes=2100)
-    _, b2, _ = decode_inputs([d / "out2" / "codebook.pdf"])
-    dec_im2 = Image.open(io.BytesIO(b2))
-    assert man2["img_compressed"] and dec_im2.size[0] > 0  # compressed & decoded ok (dims may change with AVIF)
-    assert man2["pages"] == 1, f"Image should fit on 1 page, got {man2['pages']}"
-    print(f"  [PASS] Photo compress: {man2['orig_bytes']} B PNG -> {man2['payload_bytes']} B AVIF {dec_im2.size} -> {man2['first_grid']} ({man2['first_px']} px), 1 page")
+    # 3. Camera blur + 18-deg rotation + JPEG + downscale on CHROMA-4
+    ps_c4, _ = encode_file(b_path, d / "cam_src", mode="chroma4", ecc="balanced")
+    im = Image.open(ps_c4[0]).convert("RGB")
+    tw = int(im.width * 0.72)
+    im = im.resize((tw, int(im.height * tw / im.width)), Image.Resampling.BILINEAR)
+    im = im.rotate(18.0, expand=True, resample=Image.Resampling.BILINEAR,
+                   fillcolor="white").filter(ImageFilter.GaussianBlur(0.45))
+    cam_fp = d / "camera.jpg"
+    im.save(cam_fp, "JPEG", quality=82)
+    _, out_c, _ = decode_inputs([cam_fp])
+    assert out_c == data2
+    print("  [PASS] Camera capture (0.72x + 18 deg + blur + JPEG 82)")
 
-    # 3. Real 203-DPI Thermal Printer Sim on a SINGLE-PAGE payload (500 B fits 1 page at 72px)
-    data3_small = os.urandom(500)
-    p3s = d / "small500.bin"
-    p3s.write_bytes(data3_small)
-    paths3s, man3s = encode_file(p3s, d / "out3s", page_size="balanced")
-    assert man3s["pages"] == 1, f"500B should fit in 1 page, got {man3s['pages']}"
-    im_th = Image.open(paths3s[0]).convert("L")
-    th_w = 640
-    im_th = im_th.resize((th_w, int(im_th.height * th_w / im_th.width)), Image.Resampling.BILINEAR)
-    im_th = im_th.filter(ImageFilter.MinFilter(3)).point(lambda p: 0 if p < 140 else 255).convert("RGB")
-    im_th = im_th.rotate(18.0, expand=True, resample=Image.Resampling.BILINEAR, fillcolor="white").filter(ImageFilter.GaussianBlur(0.5))
-    th_fp = d / "thermal_receipt_cam.jpg"
-    im_th.save(th_fp, "JPEG", quality=75)
-    n3, b3, st3 = decode_inputs([th_fp])
-    assert b3 == data3_small
-    print(f"  [PASS] 203-DPI Thermal Print Bleed + 18deg Cam Blur: {st3['chunks_ok']}/{st3['chunks_total']} chunks -> 100% recovered!")
-
-    # 4. Even a compact-preset payload grows the grid instead of spilling to page 2
-    data4 = os.urandom(14000)
-    p4 = d / "single14k.bin"
-    p4.write_bytes(data4)
-    paths4, man4 = encode_file(p4, d / "out4", page_size="compact")
-    assert man4["pages"] == 1, f"All inputs must fit 1 page, got {man4['pages']}"
-    n4, b4, st4 = decode_inputs([d / "out4" / "pages.zip"])
-    assert b4 == data4
-    print(f"  [PASS] Single-page compact growth ({man4['first_grid']}), ZIP dec {st4['elapsed_s']}s")
+    # 4. Destroyed top-right corner + 40% page erased (armored ECC)
+    ps_arm, man_arm = encode_file(b_path, d / "armored", mode="mono", ecc="armored")
+    arr = np.asarray(Image.open(ps_arm[0]).convert("RGB")).copy()
+    arr[:, int(arr.shape[1] * 0.58):] = 255
+    dmg_fp = d / "erased42.png"
+    Image.fromarray(arr).save(dmg_fp)
+    _, out_dmg, st_dmg = decode_inputs([dmg_fp])
+    assert out_dmg == data2
+    print(f"  [PASS] 42% right-side destroyed (2 anchors + 1 header gone) -> {st_dmg['blocks_clean']}/{st_dmg['blocks_total']} clean blocks, full RS recovery")
 
     print("SELFTEST ALL PASS")
     return True
 
 
-# ----------------------------------------------------------------------------
-# Simple White-Themed Web UI with Phone Camera & LAN/HTTPS Banner
-# ----------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Web UI
+# ---------------------------------------------------------------------------
 def _local_lan_ip() -> str:
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -2124,106 +1868,135 @@ HTML_TEMPLATE = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>SIGIL-ORBIT — Thermal &amp; Camera Alignment Data Code</title>
+<title>SIGIL 4.0 — Compact High-Density Optical Code</title>
 <style>
 *{box-sizing:border-box}
 body{margin:0;font:15px/1.5 system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;color:#0f172a;
- background:#ffffff;min-height:100vh;padding:24px 16px}
-.wrap{max-width:960px;margin:0 auto}
+ background:#f8fafc;min-height:100vh;padding:22px 16px}
+.wrap{max-width:980px;margin:0 auto}
 header{margin-bottom:20px;text-align:center}
-.logo{font-size:28px;font-weight:800;letter-spacing:1.5px;color:#0f172a}
-.sub{color:#64748b;font-size:14px;margin-top:4px}
-.pill{display:inline-block;margin-top:8px;padding:6px 12px;border-radius:99px;background:#f8fafc;
- border:1px solid #e2e8f0;font-size:12.5px;color:#334155}
+.logo{font-size:28px;font-weight:800;letter-spacing:1.4px;color:#0f172a}
+.badge{display:inline-block;vertical-align:middle;font-size:11px;font-weight:700;padding:3px 8px;
+ border-radius:99px;background:#0066ff;color:#fff;margin-left:6px;letter-spacing:.5px}
+.sub{color:#475569;font-size:13.5px;margin-top:5px}
+.pill{display:inline-block;margin-top:8px;padding:6px 12px;border-radius:99px;background:#ffffff;
+ border:1px solid #cbd5e1;font-size:12.5px;color:#334155}
 .pill code{font-weight:700;color:#0f172a}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:20px}
 @media(max-width:780px){.grid{grid-template-columns:1fr}}
 .card{background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;padding:22px;
- box-shadow:0 2px 12px rgba(15,23,42,.04)}
+ box-shadow:0 2px 14px rgba(15,23,42,.05)}
 .card h2{margin:0 0 6px;font-size:18px;color:#0f172a}
-.hint{color:#64748b;font-size:13px;margin:0 0 16px}
-.drop{display:block;border:2px dashed #cbd5e1;border-radius:12px;padding:26px 16px;text-align:center;
+.hint{color:#64748b;font-size:13px;margin:0 0 14px}
+.drop{display:block;border:2px dashed #cbd5e1;border-radius:12px;padding:22px 16px;text-align:center;
  color:#475569;background:#f8fafc;cursor:pointer;transition:.15s}
-.drop:hover,.drop.over{border-color:#0f172a;background:#f1f5f9;color:#0f172a}
-.drop b{display:block;color:#0f172a;font-size:15px;margin-bottom:4px}
+.drop:hover,.drop.over{border-color:#0066ff;background:#eff6ff;color:#0f172a}
+.drop b{display:block;color:#0f172a;font-size:14.5px;margin-bottom:3px}
 .fname{margin-top:8px;font-size:13px;color:#059669;font-weight:600;word-break:break-all}
 input[type=file]{display:none}
-.chk{display:flex;align-items:center;gap:8px;margin-top:14px;font-size:13.5px;color:#0f172a;cursor:pointer}
-.chk input{width:16px;height:16px;accent-color:#0f172a;cursor:pointer}
-textarea{width:100%;min-height:82px;padding:10px 12px;border-radius:10px;border:1px solid #cbd5e1;
+.row2{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}
+.field label{display:block;font-size:12px;font-weight:700;color:#475569;margin-bottom:4px}
+select{width:100%;padding:8px 10px;border-radius:9px;border:1px solid #cbd5e1;background:#fff;
+ color:#0f172a;font:inherit;font-size:13px;font-weight:600}
+.chk{display:flex;align-items:center;gap:8px;margin-top:12px;font-size:13px;color:#0f172a;cursor:pointer}
+.chk input{width:16px;height:16px;accent-color:#0066ff;cursor:pointer}
+textarea{width:100%;min-height:80px;padding:10px 12px;border-radius:10px;border:1px solid #cbd5e1;
  background:#ffffff;color:#0f172a;font:inherit;font-size:14px;resize:vertical;margin-bottom:10px}
-textarea:focus{outline:2px solid #0f172a;border-color:#0f172a}
+textarea:focus{outline:2px solid #0066ff;border-color:#0066ff}
 .txtbox{margin-top:12px;text-align:left;background:#f8fafc;border:1px solid #cbd5e1;border-radius:10px;
  padding:12px;white-space:pre-wrap;word-break:break-word;font:13.5px/1.5 ui-monospace,Consolas,monospace;
  color:#0f172a;max-height:240px;overflow:auto}
-button{margin-top:16px;width:100%;padding:12px 16px;border:0;border-radius:10px;font-weight:700;font-size:15px;
+button{margin-top:14px;width:100%;padding:11px 16px;border:0;border-radius:10px;font-weight:700;font-size:14.5px;
  color:#ffffff;background:#0f172a;cursor:pointer;transition:.15s}
 button:hover{background:#1e293b}button:disabled{opacity:.5;cursor:not-allowed}
-.pbar{margin-top:12px;height:6px;border-radius:99px;background:#e2e8f0;overflow:hidden;display:none}
-.pbar>div{height:100%;width:0%;background:#0f172a;transition:width .2s}
-.status{margin-top:12px;font:13px/1.5 ui-monospace,Consolas,monospace;color:#334155;
+.pbar{margin-top:10px;height:6px;border-radius:99px;background:#e2e8f0;overflow:hidden;display:none}
+.pbar>div{height:100%;width:0%;background:#0066ff;transition:width .2s}
+.status{margin-top:10px;font:12.5px/1.5 ui-monospace,Consolas,monospace;color:#334155;
  background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:10px 12px;min-height:42px;white-space:pre-wrap}
-.result{margin-top:14px}
-.btn{display:inline-block;padding:10px 15px;border-radius:9px;text-decoration:none;font-weight:600;font-size:13.5px;
+.result{margin-top:12px}
+.btn{display:inline-block;padding:9px 14px;border-radius:9px;text-decoration:none;font-weight:600;font-size:13px;
  background:#0f172a;color:#ffffff;margin:4px 8px 4px 0}
 .btn:hover{background:#334155}
-.btn.green{background:#059669}.btn.green:hover{background:#047857}
-.btn.outline{background:#ffffff;color:#0f172a;border:1px solid #cbd5e1}.btn.outline:hover{background:#f8fafc}
-.preview{margin-top:12px;text-align:center;background:#ffffff;border:1px solid #e2e8f0;border-radius:10px;padding:10px}
-.preview img,.preview video{max-width:100%;max-height:340px;border:1px solid #e2e8f0}
-.thumbs{display:grid;grid-template-columns:repeat(auto-fill,minmax(92px,1fr));gap:8px;margin-top:10px}
-.thumbs a img{width:100%;height:92px;object-fit:contain;border-radius:8px;border:1px solid #cbd5e1;background:#ffffff;padding:3px}
-footer{margin-top:22px;color:#94a3b8;font-size:12px;text-align:center}
+.btn.green{background:#059669}
+.btn.outline{background:#ffffff;color:#0f172a;border:1px solid #cbd5e1}
+.preview{margin-top:10px;text-align:center;background:#ffffff;border:1px solid #e2e8f0;border-radius:10px;padding:12px}
+.preview img,.preview video{max-width:100%;max-height:320px;image-rendering:auto;border:1px solid #e2e8f0;border-radius:6px}
+footer{margin-top:20px;color:#64748b;font-size:12px;text-align:center}
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
-    <div class="logo">SIGIL-ORBIT</div>
-    <div class="sub">1-Bit Printable B&amp;W Alignment Code · Zero Empty Margin · 35% Damage Protection · Phone Ready</div>
-    <div class="pill">Mobile Wi-Fi URL (same Wi-Fi): <code>http://__LAN_IP__:__PORT__</code></div>
+    <div class="logo">SIGIL <span class="badge">v4.0 NEXUS</span></div>
+    <div class="sub">Compact High-Density Optical Code · Up to 3× QR Density · Smart Compression · Soft-Erasure Reed–Solomon</div>
+    <div class="pill">Mobile Wi-Fi URL: <code>http://__LAN_IP__:__PORT__</code></div>
   </header>
-
   <div class="grid">
     <div class="card">
-      <h2>1. Create Thermal / Camera Code</h2>
-      <p class="hint">Type text or upload an image, video, or any file. Everything is encoded on exactly one sharp 1-bit black-and-white page.</p>
-      <textarea id="txt" placeholder="Type or paste any text, message, link, or JSON here…"></textarea>
+      <h2>1. Create SIGIL Code</h2>
+      <p class="hint">Text, image, HTML, video or any file — compressed and packed into one compact, scannable SIGIL code.</p>
+      <textarea id="txt" placeholder="Type or paste any text, URL, JSON, or message…"></textarea>
       <label class="drop" id="drop1">
-        <b>Or Click / Drop Image, Video, or File</b>Images stay on 1 single page automatically
+        <b>Or Click / Drop Image, Video, or File</b>Compact single-code output
         <div class="fname" id="fn1"></div>
         <input type="file" id="f">
       </label>
+      <div class="row2">
+        <div class="field">
+          <label for="mode">Optical Format</label>
+          <select id="mode">
+            <option value="chroma4" selected>Color-4 (2× QR Density)</option>
+            <option value="chroma8">Color-8 (3× QR Ultra)</option>
+            <option value="mono">B&amp;W Mono (Print / Thermal)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="ecc">Damage Protection (ECC)</label>
+          <select id="ecc">
+            <option value="compact">Compact (20%)</option>
+            <option value="balanced" selected>Balanced (35% · Default)</option>
+            <option value="strong">Strong (60%)</option>
+            <option value="armored">Armored (100% · Half-Page)</option>
+          </select>
+        </div>
+      </div>
       <label class="chk">
         <input type="checkbox" id="imgcomp" checked>
-        Compress images &amp; videos first (AVIF / compact MP4)
+        Smart compress images &amp; videos (AVIF / compact MP4)
       </label>
-      <button id="b1" onclick="enc()">Create Alignment Code</button>
+      <button id="b1" onclick="enc()">Generate Compact SIGIL</button>
       <div class="pbar" id="pb1"><div></div></div>
       <div class="status" id="o1">Ready.</div>
       <div class="result" id="r1"></div>
     </div>
-
     <div class="card">
-      <h2>2. Scan or Upload Code</h2>
-      <p class="hint">Scan with a phone camera, or upload code PNG image(s), <b>codebook.pdf</b>, or <b>pages.zip</b>.</p>
+      <h2>2. Scan or Decode SIGIL</h2>
+      <p class="hint">Auto-detects Color-4, Color-8, or B&amp;W Mono from camera photos, PNG, PDF, or ZIP.</p>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px">
         <label class="btn green" style="margin:0;text-align:center;cursor:pointer">
           Take Camera Photo
           <input type="file" id="camcap" accept="image/*" capture="environment">
         </label>
-        <button type="button" id="camBtn" class="outline" style="margin:0;padding:10px 12px;font-size:13.5px;border:1px solid #cbd5e1;color:#0f172a;background:#ffffff" onclick="toggleLiveCam()">Live Camera Scan</button>
+        <button type="button" id="camBtn" class="outline" style="margin:0;padding:9px 12px;font-size:13px;color:#0f172a;background:#ffffff" onclick="toggleLiveCam()">Live Camera Scan</button>
       </div>
-      <div id="camBox" style="display:none;margin-bottom:12px;border:1px solid #cbd5e1;border-radius:12px;padding:10px;background:#f8fafc;text-align:center">
-        <video id="camVid" autoplay playsinline muted style="width:100%;max-height:280px;border-radius:8px;background:#000"></video>
-        <div style="display:flex;gap:8px;margin-top:8px">
-          <button type="button" style="margin:0;padding:10px;font-size:13.5px" onclick="snapScan(false)">Capture &amp; Scan</button>
-          <button type="button" class="outline" style="margin:0;padding:10px;font-size:13.5px;border:1px solid #cbd5e1;color:#0f172a;background:#ffffff" onclick="stopLiveCam()">Close</button>
+      <div id="camModal" style="display:none;position:fixed;inset:0;background:rgba(2,6,23,.92);z-index:60;align-items:center;justify-content:center;flex-direction:column">
+        <div style="background:#0f172a;border-radius:18px;padding:16px;width:min(94vw,360px);text-align:center;box-shadow:0 24px 60px rgba(0,0,0,.5)">
+          <div style="color:#f8fafc;font-weight:700;font-size:14px;margin-bottom:10px">Live Camera · Align Corner Bullseyes</div>
+          <div style="position:relative;width:100%;aspect-ratio:1;background:#000;border-radius:12px;overflow:hidden;border:2px solid #334155">
+            <video id="camVid" autoplay playsinline muted style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:#000"></video>
+            <div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none">
+              <div style="width:60%;aspect-ratio:1;border:2px dashed #60a5fa;border-radius:10px"></div>
+            </div>
+          </div>
+          <div id="camStatus" class="hint" style="color:#94a3b8;margin:10px 0">Keep all corner bullseyes inside the square.</div>
+          <div style="display:flex;gap:8px;justify-content:center">
+            <button type="button" id="camCapture" class="btn green" style="margin:0" onclick="snapScan(true)">Capture &amp; Scan</button>
+            <button type="button" id="camClose" class="btn outline" style="margin:0" onclick="stopLiveCam()">Close</button>
+          </div>
         </div>
-        <div class="hint" style="margin:6px 0 0">Hold steady so all four square corner markers stay inside the frame. Print or display the code at 100% size, never "fit to A4".</div>
       </div>
       <label class="drop" id="drop2">
-        <b>Click or Drop Code Files Here</b>PNG / JPG pages, PDF, or ZIP
+        <b>Click or Drop Code Files Here</b>PNG / JPG / PDF / ZIP
         <div class="fname" id="fn2"></div>
         <input type="file" id="imgs" multiple accept="image/*,.pdf,.zip">
       </label>
@@ -2233,18 +2006,13 @@ footer{margin-top:22px;color:#94a3b8;font-size:12px;text-align:center}
       <div class="result" id="r2"></div>
     </div>
   </div>
-
-  <footer>SIGIL-ORBIT · Thermal-Safe 32-bit Crests · Flush circular bullseyes · Self-calibrating Otsu deconvolution</footer>
+  <footer>SIGIL 4.0 · Compact Multi-Bit Optical Lattice · On-Code Color Calibration · Soft-Erasure Reed–Solomon</footer>
 </div>
 <script>
 const $=id=>document.getElementById(id);
 function wire(drop,input,fnEl,onPick){
   const d=$(drop),i=$(input);
-  const show=()=>{
-    const fs=[...i.files];
-    $(fnEl).textContent=fs.length?(fs.length===1?fs[0].name+' ('+fmt(fs[0].size)+')':fs.length+' files selected'):'';
-    if(onPick&&fs.length)onPick();
-  };
+  const show=()=>{const fs=[...i.files];$(fnEl).textContent=fs.length?(fs.length===1?fs[0].name+' ('+fmt(fs[0].size)+')':fs.length+' files selected'):'';if(onPick&&fs.length)onPick();};
   i.onchange=show;
   d.ondragover=e=>{e.preventDefault();d.classList.add('over')};
   d.ondragleave=()=>d.classList.remove('over');
@@ -2255,153 +2023,102 @@ function prog(id,pct){const pb=$(id);pb.style.display='block';pb.firstElementChi
 wire('drop1','f','fn1',()=>{$('txt').value='';});
 wire('drop2','imgs','fn2');
 $('txt').oninput=()=>{if($('txt').value.trim()){$('f').value='';$('fn1').textContent='';}};
-
-async function pollJob(jobId, outEl, pbId){
+async function pollJob(jobId,outEl,pbId){
   while(true){
-    await new Promise(r=>setTimeout(r,200));
-    const r=await fetch('/job/'+jobId);
-    const j=await r.json();
-    if(j.status==='running'){
-      const pct=j.total?Math.round(100*j.done/j.total):10;
-      prog(pbId,pct);
-      $(outEl).textContent=j.message||'Working…';
-    }else return j;
+    await new Promise(r=>setTimeout(r,150));
+    const r=await fetch('/job/'+jobId);const j=await r.json();
+    if(j.status==='running'){const pct=j.total?Math.round(100*j.done/j.total):10;prog(pbId,pct);$(outEl).textContent=j.message||'Working…';}
+    else return j;
   }
 }
-
 async function enc(){
-  const file=$('f').files[0];
-  const txt=$('txt').value;
-  let body=file, fname=file?file.name:'';
-  if(!body){
-    if(!txt.trim()){$('o1').textContent='Please enter text or choose a file first.';return;}
-    body=new Blob([txt],{type:'text/plain;charset=utf-8'});
-    fname='text.txt';
-  }
+  const file=$('f').files[0],txt=$('txt').value;
+  let body=file,fname=file?file.name:'';
+  if(!body){if(!txt.trim()){$('o1').textContent='Please enter text or choose a file first.';return;}
+    body=new Blob([txt],{type:'text/plain;charset=utf-8'});fname='text.txt';}
   $('b1').disabled=true;$('r1').innerHTML='';prog('pb1',5);
   $('o1').textContent='Encoding '+fname+' ('+fmt(body.size)+')…';
   try{
-    const qs='?name='+encodeURIComponent(fname)+'&page_size=balanced&red=0.35&imgcomp='
-      +($('imgcomp').checked?'1':'0')+'&imgtarget=2100&vidtarget=120000';
+    const qs='?name='+encodeURIComponent(fname)
+      +'&mode='+encodeURIComponent($('mode').value)
+      +'&ecc='+encodeURIComponent($('ecc').value)
+      +'&imgcomp='+($('imgcomp').checked?'1':'0')
+      +'&imgtarget=2100&vidtarget=120000';
     const r=await fetch('/encode_stream'+qs,{method:'POST',body});
     const start=await r.json();
     if(start.error){$('o1').textContent='Error: '+start.error;return;}
     const j=await pollJob(start.job_id,'o1','pb1');
     if(j.error){$('o1').textContent='Error: '+j.error;return;}
-    prog('pb1',100);
-    const m=j.manifest;
-    const compInfo=m.img_compressed?`Original ${fmt(m.orig_bytes)} → Compressed ${fmt(m.payload_bytes)}\n`:'';
-    $('o1').textContent=`Done in ${m.elapsed_s}s — ${m.pages} page\n${compInfo}GRID: ${m.first_grid} modules (${m.first_px} px), 1-bit B&W`;
-    const urls=j.pageUrls||[];
-    let h='';
-    if(urls.length===1){
-      h+=`<div class="preview"><a href="${urls[0]}" target="_blank"><img src="${urls[0]}" alt="SIGIL-ORBIT Code"></a></div>`;
-      h+=`<a class="btn green" href="${urls[0]}" download="sigil_orbit.png">Download PNG</a>`;
-    }
-    h+=`<a class="btn" href="${j.pdf}" download="codebook.pdf">Download PDF</a>`;
-    if(urls.length>1){
-      h+=`<a class="btn green" href="${j.zip}" download="pages.zip">Download All PNGs (.zip)</a>`;
-      h+='<div class="thumbs">'+urls.slice(0,24).map(u=>`<a href="${u}" target="_blank"><img src="${u}"></a>`).join('')+'</div>';
-      if(urls.length>24)h+=`<p class="hint" style="margin-top:8px">Showing first 24 of ${urls.length} pages — use PDF or ZIP above.</p>`;
-    }
+    prog('pb1',100);const m=j.manifest;
+    const compInfo=m.img_compressed?`Original ${fmt(m.orig_bytes)} → ${fmt(m.payload_bytes)} (${m.compression})\n`:'';
+    $('o1').textContent=`Done in ${m.elapsed_s}s · ${m.format} (${m.pattern})\n${compInfo}Grid: ${m.first_grid} modules (${m.first_px} px, ${m.cell_px} px/mod)\n${m.data_type} · ${fmt(m.payload_bytes)} (${m.total_bits} bits) · ${m.redundancy_pct}% ECC (${m.damage_recovery_pct}% erasure recovery)`;
+    const u=j.pageUrls||[];let h='';
+    if(u.length===1){h+=`<div class="preview"><a href="${u[0]}" target="_blank"><img src="${u[0]}" alt="SIGIL 4.0"></a></div>`;
+      h+=`<a class="btn green" href="${u[0]}" download="sigil_v4.png">Download PNG</a>`;}
+    h+=`<a class="btn" href="${j.pdf}" download="codebook.pdf">Download A4 PDF</a>`;
     $('r1').innerHTML=h;
   }catch(e){$('o1').textContent='Error: '+e.message;}
   finally{$('b1').disabled=false;}
 }
-
 async function dec(filesOverride){
-  const fs=filesOverride||[...$('imgs').files];if(!fs.length){$('o2').textContent='Please choose code PNG, PDF, or ZIP files.';return false;}
+  const fs=filesOverride||[...$('imgs').files];if(!fs.length){$('o2').textContent='Please choose code PNG, JPG, PDF, or ZIP.';return false;}
   $('b2').disabled=true;$('r2').innerHTML='';prog('pb2',5);
   try{
     const sid=await (await fetch('/decode_start',{method:'POST'})).json();
     for(let i=0;i<fs.length;i++){
       $('o2').textContent=`Uploading ${i+1}/${fs.length}: ${fs[i].name}…`;
       prog('pb2',Math.round(5+45*(i+1)/fs.length));
-      const ur=await fetch('/decode_add?sid='+sid.sid+'&name='+encodeURIComponent(fs[i].name),{method:'POST',body:fs[i]});
-      const uj=await ur.json();
+      const uj=await (await fetch('/decode_add?sid='+sid.sid+'&name='+encodeURIComponent(fs[i].name),{method:'POST',body:fs[i]})).json();
       if(uj.error)throw new Error(uj.error);
     }
-    $('o2').textContent='Scanning Thermal/Camera Crests…';
-    const rr=await fetch('/decode_run?sid='+sid.sid,{method:'POST'});
-    const start=await rr.json();
+    $('o2').textContent='Detecting anchors & running soft-erasure RS…';
+    const start=await (await fetch('/decode_run?sid='+sid.sid,{method:'POST'})).json();
     if(start.error)throw new Error(start.error);
     const j=await pollJob(start.job_id,'o2','pb2');
     if(j.error){$('o2').textContent='Error: '+j.error;return false;}
-    prog('pb2',100);
-    const s=j.stats;
-    $('o2').textContent=`Recovered: ${j.name} (${fmt(s.bytes)}) in ${s.elapsed_s}s ✓`;
+    prog('pb2',100);const s=j.stats;
+    $('o2').textContent=`Recovered: ${j.name} (${fmt(s.bytes)}) in ${s.elapsed_s}s ✓\nMode: ${s.mode} (${s.bits_per_module} b/mod) · ${s.blocks_clean}/${s.blocks_total} clean RS blocks · ${s.redundancy_pct}% ECC · conf ${s.mean_confidence}`;
     let h='';
-    if(s.is_text && typeof s.text_preview==='string'){
-      const pre=document.createElement('pre');
-      pre.className='txtbox';
-      pre.textContent=s.text_preview;
-      const cp=document.createElement('button');
-      cp.type='button';cp.className='btn';cp.style='width:auto;margin:6px 8px 6px 0';
-      cp.textContent='Copy Text';
-      cp.onclick=()=>{navigator.clipboard.writeText(s.text_preview);cp.textContent='Copied ✓';setTimeout(()=>cp.textContent='Copy Text',1500);};
-      $('r2').appendChild(pre);
-      $('r2').appendChild(cp);
-    }else if(s.is_image){
-      h+=`<div class="preview"><img src="${j.file}" alt="${j.name}"></div>`;
-    }else if(s.is_video){
-      h+=`<div class="preview"><video src="${j.file}" controls playsinline></video></div>`;
-    }
+    if(s.is_text&&typeof s.text_preview==='string'){
+      const pre=document.createElement('pre');pre.className='txtbox';pre.textContent=s.text_preview;
+      const cp=document.createElement('button');cp.type='button';cp.className='btn';cp.style='width:auto;margin:6px 8px 6px 0';
+      cp.textContent='Copy Text';cp.onclick=()=>{navigator.clipboard.writeText(s.text_preview);cp.textContent='Copied ✓';setTimeout(()=>cp.textContent='Copy Text',1500);};
+      $('r2').appendChild(pre);$('r2').appendChild(cp);
+    }else if(s.is_image){h+=`<div class="preview"><img src="${j.file}" alt="${j.name}"></div>`;}
+    else if(s.is_video){h+=`<div class="preview"><video src="${j.file}" controls playsinline></video></div>`;}
     const wrap=document.createElement('span');
     let dl=`<a class="btn green" href="${j.file}" download="${j.name}">Download ${j.name}</a>`;
-    if(j.png_file){
-      dl+=`<a class="btn outline" href="${j.png_file}" download="${j.png_name}">Download as PNG</a>`;
-    }
-    wrap.innerHTML=h+dl;
-    $('r2').appendChild(wrap);
-    return true;
+    if(j.png_file)dl+=`<a class="btn outline" href="${j.png_file}" download="${j.png_name}">Download as PNG</a>`;
+    wrap.innerHTML=h+dl;$('r2').appendChild(wrap);return true;
   }catch(e){$('o2').textContent='Error: '+e.message;return false;}
   finally{$('b2').disabled=false;}
 }
-
-$('camcap').onchange=async e=>{
-  const fs=[...e.target.files];
-  if(fs.length){$('fn2').textContent=fs[0].name;await dec(fs);}
-  e.target.value='';
-};
-
+$('camcap').onchange=async e=>{const fs=[...e.target.files];if(fs.length){$('fn2').textContent=fs[0].name;await dec(fs);}e.target.value='';};
 let camStream=null,camTimer=null,camBusy=false;
 function stopLiveCam(){
   if(camTimer){clearInterval(camTimer);camTimer=null;}
   if(camStream){camStream.getTracks().forEach(t=>t.stop());camStream=null;}
-  $('camBox').style.display='none';
-  $('camBtn').textContent='Live Camera Scan';
+  $('camModal').style.display='none';$('camBtn').textContent='Live Camera Scan';
 }
 async function snapScan(silent){
-  if(!camStream||camBusy)return;
-  const v=$('camVid');if(!v.videoWidth)return;
-  camBusy=true;
+  if(!camStream||camBusy)return;const v=$('camVid');if(!v.videoWidth)return;camBusy=true;
   try{
-    const c=document.createElement('canvas');
-    c.width=v.videoWidth;c.height=v.videoHeight;
+    const c=document.createElement('canvas');c.width=v.videoWidth;c.height=v.videoHeight;
     c.getContext('2d').drawImage(v,0,0);
     const blob=await new Promise(res=>c.toBlob(res,'image/jpeg',0.92));
-    const file=new File([blob],'camera_scan.jpg',{type:'image/jpeg'});
-    const ok=await dec([file]);
-    if(ok){stopLiveCam();}
-    else if(silent){$('o2').textContent='Scanning camera feed — keep all 4 circular corner bullseyes inside view…';}
+    const ok=await dec([new File([blob],'camera_scan.jpg',{type:'image/jpeg'})]);
+    if(ok)stopLiveCam();else if(silent)$('o2').textContent='Scanning camera feed — keep corner bullseyes inside view…';
   }finally{camBusy=false;}
 }
 async function toggleLiveCam(){
   if(camStream){stopLiveCam();return;}
   if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){
-    $('o2').textContent='Live viewfinder requires HTTPS or localhost. Use the green "Take Camera Photo" button above instead!';
-    return;
-  }
+    $('o2').textContent='Live viewfinder needs HTTPS or localhost. Use "Take Camera Photo" instead!';return;}
   try{
     camStream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:1080}}});
-    $('camVid').srcObject=camStream;
-    $('camBox').style.display='block';
-    $('camBtn').textContent='Stop Camera';
-    $('o2').textContent='Camera active — auto-scanning frames…';
-    camTimer=setInterval(()=>snapScan(true),1600);
-  }catch(err){
-    $('o2').textContent='Camera access denied or requires HTTPS ('+err.message+'). Use "Take Camera Photo" above!';
-  }
+    $('camVid').srcObject=camStream;$('camModal').style.display='flex';$('camBtn').textContent='Stop Camera';
+    $('o2').textContent='Camera active — align corner bullseyes…';camTimer=setInterval(()=>snapScan(true),1500);
+  }catch(err){$('o2').textContent='Camera access denied ('+err.message+'). Use "Take Camera Photo" above!';$('camModal').style.display='none';}
 }
 </script>
 </body>
@@ -2409,102 +2126,81 @@ async function toggleLiveCam(){
 """
 
 
-def serve(port: int = 8010):
+def serve(port: int = 8010, root: Path | str | None = None):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-    root = Path("sigil_web")
-    root.mkdir(exist_ok=True)
-    jobs = {}
-    jobs_lock = threading.Lock()
+    root = Path(root) if root is not None else Path("sigil_web")
+    root.mkdir(parents=True, exist_ok=True)
+    jobs, jobs_lock = {}, threading.Lock()
     lan_ip = _local_lan_ip()
-    html_page = HTML_TEMPLATE.replace("__LAN_IP__", lan_ip).replace("__PORT__", str(port))
+    html = HTML_TEMPLATE.replace("__LAN_IP__", lan_ip).replace("__PORT__", str(port))
 
-    def _stream_to_file(rfile, clen: int, dst: Path):
-        rem = clen
-        with open(dst, "wb") as f:
-            while rem > 0:
-                chunk = rfile.read(min(1024 * 1024, rem))
-                if not chunk: break
-                f.write(chunk)
-                rem -= len(chunk)
+    def send(handler, code, obj, ctype="application/json; charset=utf-8"):
+        data = json.dumps(obj).encode("utf-8") if not isinstance(obj, bytes) else obj
+        handler.send_response(code)
+        handler.send_header("Content-Type", ctype)
+        handler.send_header("Content-Length", str(len(data)))
+        handler.end_headers()
+        handler.wfile.write(data)
+
+    def stream_to_file(rfile, clen, fp):
+        with open(fp, "wb") as f:
+            left = clen
+            while left > 0:
+                buf = rfile.read(min(1024 * 1024, left))
+                if not buf:
+                    break
+                f.write(buf)
+                left -= len(buf)
 
     class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *a): pass
-
-        def _send(self, code: int, body, ctype: str = "application/json"):
-            if isinstance(body, dict): body = json.dumps(body).encode("utf-8")
-            elif isinstance(body, str): body = body.encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+        def log_message(self, *_):
+            pass
 
         def do_GET(self):
             u = urlparse(self.path)
             p = u.path
             if p == "/":
-                return self._send(200, html_page, "text/html; charset=utf-8")
+                return send(self, 200, html.encode("utf-8"), "text/html; charset=utf-8")
             if p.startswith("/job/"):
-                jid = p.split("/job/", 1)[1]
+                jid = p[5:]
                 with jobs_lock:
-                    j = jobs.get(jid, dict(status="error", error="Unknown job"))
-                return self._send(200, j)
-            rel = p.lstrip("/").replace("..", "")
-            fp = (root / rel).resolve()
-            if not str(fp).startswith(str(root.resolve())) or not fp.exists() or not fp.is_file():
-                return self._send(404, "not found", "text/plain")
-            suf = fp.suffix.lower()
-            ctype = {
-                ".pdf": "application/pdf", ".png": "image/png", ".jpg": "image/jpeg",
-                ".jpeg": "image/jpeg", ".webp": "image/webp", ".avif": "image/avif",
-                ".mp4": "video/mp4", ".webm": "video/webm", ".zip": "application/zip",
-                ".json": "application/json",
-            }.get(suf, "application/octet-stream")
-            sz = fp.stat().st_size
-            self.send_response(200)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(sz))
-            if ctype == "application/octet-stream":
-                self.send_header("Content-Disposition", f'attachment; filename="{fp.name}"')
-            self.end_headers()
-            with open(fp, "rb") as f:
-                while True:
-                    buf = f.read(1024 * 1024)
-                    if not buf: break
-                    self.wfile.write(buf)
+                    job = dict(jobs.get(jid, {"status": "error", "error": "unknown job"}))
+                return send(self, 200, job)
+            fp = root / unquote(p).lstrip("/").replace("..", "")
+            if fp.is_file() and root.resolve() in fp.resolve().parents:
+                data = fp.read_bytes()
+                ctype = {".png": "image/png", ".jpg": "image/jpeg", ".pdf": "application/pdf",
+                         ".zip": "application/zip"}.get(fp.suffix.lower(), "application/octet-stream")
+                return send(self, 200, data, ctype)
+            return send(self, 404, {"error": "not found"})
 
         def do_POST(self):
-            u = urlparse(self.path); p = u.path; qs = parse_qs(u.query)
+            u = urlparse(self.path)
+            p, qs = u.path, parse_qs(u.query)
             clen = int(self.headers.get("Content-Length", 0))
             try:
                 if p == "/encode_stream":
                     fname = Path(unquote(qs.get("name", ["upload.bin"])[0])).name or "upload.bin"
-                    psize = qs.get("page_size", ["balanced"])[0]
-                    red = float(qs.get("red", ["0.35"])[0])
+                    mode = qs.get("mode", [DEFAULT_MODE])[0]
+                    ecc = qs.get("ecc", [DEFAULT_ECC])[0]
                     imgcomp = qs.get("imgcomp", ["1"])[0] != "0"
                     imgtarget = int(qs.get("imgtarget", ["2100"])[0])
                     vidtarget = int(qs.get("vidtarget", ["120000"])[0])
-                    profname = qs.get("profile", [""])[0] or None
                     d = root / (time.strftime("code_%Y%m%d_%H%M%S_") + uuid.uuid4().hex[:6])
                     d.mkdir(parents=True, exist_ok=True)
-                    src = d / fname
-                    _stream_to_file(self.rfile, clen, src)
-                    if imgcomp and src.suffix.lower() in VIDEO_EXTS and src.stat().st_size > vidtarget and psize == "balanced":
-                        psize = "max"
+                    stream_to_file(self.rfile, clen, d / fname)
                     jid = uuid.uuid4().hex[:12]
                     with jobs_lock:
-                        jobs[jid] = dict(status="running", done=0, total=1, message="Compressing media & crafting 1-bit GRID modules…")
-
-                    def _run_enc():
+                        jobs[jid] = dict(status="running", done=0, total=1, message="Encoding compact SIGIL 4.0…")
+                    def run():
                         try:
-                            def _prog(done, tot):
-                                with jobs_lock:
-                                    jobs[jid] = dict(status="running", done=done, total=tot, message=f"Rendering page {done}/{tot}…")
                             pages, man = encode_file(
-                                src, d, page_size=psize, redundancy=red,
-                                compress_images=imgcomp, img_target_bytes=imgtarget,
-                                vid_target_bytes=vidtarget, progress_cb=_prog, profile=profname,
+                                d / fname, d,
+                                compress_images=imgcomp,
+                                img_target_bytes=imgtarget,
+                                vid_target_bytes=vidtarget,
+                                mode=mode,
+                                ecc=ecc,
                             )
                             base = "/" + d.relative_to(root).as_posix() + "/"
                             with jobs_lock:
@@ -2516,95 +2212,103 @@ def serve(port: int = 8010):
                         except Exception as ex:
                             with jobs_lock:
                                 jobs[jid] = dict(status="error", error=str(ex))
-
-                    threading.Thread(target=_run_enc, daemon=True).start()
-                    return self._send(200, dict(job_id=jid))
+                    threading.Thread(target=run, daemon=True).start()
+                    return send(self, 200, dict(job_id=jid))
 
                 if p == "/decode_start":
                     sid = time.strftime("dec_%Y%m%d_%H%M%S_") + uuid.uuid4().hex[:6]
                     (root / sid).mkdir(parents=True, exist_ok=True)
-                    return self._send(200, dict(sid=sid))
+                    return send(self, 200, dict(sid=sid))
 
                 if p == "/decode_add":
                     sid = qs.get("sid", [""])[0].replace("..", "")
-                    fname = Path(unquote(qs.get("name", ["page.png"])[0])).name or "page.png"
-                    sdir = root / sid
-                    if not sdir.exists():
-                        return self._send(200, dict(error="Invalid decode session"))
-                    _stream_to_file(self.rfile, clen, sdir / fname)
-                    return self._send(200, dict(ok=True))
+                    name = Path(unquote(qs.get("name", ["upload"])[0])).name or "upload"
+                    stream_to_file(self.rfile, clen, root / sid / name)
+                    return send(self, 200, dict(ok=True))
 
                 if p == "/decode_run":
                     sid = qs.get("sid", [""])[0].replace("..", "")
-                    sdir = root / sid
-                    if not sdir.exists():
-                        return self._send(200, dict(error="Invalid decode session"))
-                    in_files = sorted(f for f in sdir.iterdir() if f.is_file())
+                    inputs = sorted((root / sid).glob("*"))
                     jid = uuid.uuid4().hex[:12]
                     with jobs_lock:
-                        jobs[jid] = dict(status="running", done=0, total=len(in_files), message="Scanning Thermal/Camera Crests…")
-
-                    def _run_dec():
+                        jobs[jid] = dict(status="running", done=0, total=len(inputs),
+                                         message="Reading bullseyes and calibrating…")
+                    def run_dec():
                         try:
-                            def _prog(done, tot):
-                                with jobs_lock:
-                                    jobs[jid] = dict(status="running", done=done, total=tot, message=f"Decoded page {done}/{tot}…")
-                            name, out_fp, st = decode_inputs(in_files, progress_cb=_prog, out_file_dir=sdir)
-                            rel = "/" + out_fp.relative_to(root).as_posix()
-                            res = dict(status="done", name=name, file=rel, stats=st)
-                            if Path(name).suffix.lower() in (".avif", ".webp"):
-                                png_name = Path(name).stem + ".png"
-                                png_fp = sdir / png_name
-                                Image.open(out_fp).save(png_fp)
-                                res["png_file"] = "/" + png_fp.relative_to(root).as_posix()
-                                res["png_name"] = png_name
+                            name, data, stats = decode_inputs(inputs)
+                            outdir = root / sid / "recovered"
+                            outdir.mkdir(exist_ok=True)
+                            fp = outdir / name
+                            fp.write_bytes(data if isinstance(data, bytes) else data.read_bytes())
+                            base = "/" + (outdir.relative_to(root)).as_posix() + "/"
+                            png_name, png_file = None, None
+                            if stats["is_image"]:
+                                try:
+                                    im = Image.open(io.BytesIO(data)).convert("RGB")
+                                    png_name = Path(name).stem + ".png"
+                                    im.save(outdir / png_name)
+                                    png_file = base + png_name
+                                except Exception:
+                                    pass
                             with jobs_lock:
-                                jobs[jid] = res
+                                jobs[jid] = dict(
+                                    status="done", name=name, stats=stats,
+                                    file=base + name, png_file=png_file, png_name=png_name,
+                                )
                         except Exception as ex:
                             with jobs_lock:
                                 jobs[jid] = dict(status="error", error=str(ex))
-
-                    threading.Thread(target=_run_dec, daemon=True).start()
-                    return self._send(200, dict(job_id=jid))
+                    threading.Thread(target=run_dec, daemon=True).start()
+                    return send(self, 200, dict(job_id=jid))
+                return send(self, 404, {"error": "unknown endpoint"})
             except Exception as ex:
-                return self._send(200, dict(error=str(ex)))
-            return self._send(404, dict(error="unknown endpoint"))
+                return send(self, 400, {"error": str(ex)})
 
-    print(f"SIGIL-ORBIT Studio running at http://127.0.0.1:{port} and http://{lan_ip}:{port}  (Ctrl+C to stop)")
+    print(f"SIGIL 4.0 running at http://127.0.0.1:{port}  (LAN: http://{lan_ip}:{port})")
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
 
 
-# ----------------------------------------------------------------------------
-# CLI Entrypoint
-# ----------------------------------------------------------------------------
 def main():
-    if len(sys.argv) < 2:
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
         print(__doc__)
         return
+    if sys.argv[1] in ("-v", "--version"):
+        print(f"SIGIL {__version__} — compact high-density optical code")
+        return
     cmd = sys.argv[1]
+    if cmd == "info":
+        ap = argparse.ArgumentParser(prog="sigil_code.py info")
+        ap.add_argument("image", help="code PNG/JPG/PDF/ZIP")
+        args = ap.parse_args(sys.argv[2:])
+        imgs = _collect_inputs([args.image])
+        if not imgs:
+            raise SystemExit("No image found in input")
+        print(json.dumps(inspect_page(imgs[0][1]), indent=2))
+        return
     if cmd == "selftest":
         sys.exit(0 if selftest() else 1)
     elif cmd == "serve":
         serve(int(sys.argv[2]) if len(sys.argv) > 2 else 8010)
     elif cmd == "encode":
         ap = argparse.ArgumentParser(prog="sigil_code.py encode")
-        ap.add_argument("src", help="Input file, image, or video")
+        ap.add_argument("src")
         ap.add_argument("out_dir", nargs="?", default="sigil_out")
-        ap.add_argument("--page-size", choices=["compact", "balanced", "large", "max"], default="balanced")
-        ap.add_argument("--red", type=float, default=0.35)
+        ap.add_argument("--mode", default=DEFAULT_MODE, choices=("chroma4", "chroma8", "mono"))
+        ap.add_argument("--ecc", default=DEFAULT_ECC, help="compact (20%), balanced (35%), strong (60%), armored (100%) or %")
         ap.add_argument("--no-img-compress", action="store_true")
         ap.add_argument("--img-target", type=int, default=2100)
         ap.add_argument("--vid-target", type=int, default=120000)
-        ap.add_argument("--profile", choices=_gs.PROFILE_CHOICES, default=None,
-                        help="enable the 16-symbol glyph language (COMPACT/STANDARD/HIGH_RELIABILITY)")
+        ap.add_argument("--cell-px", type=int, default=None, help="override auto pixels per module (3..24)")
         args = ap.parse_args(sys.argv[2:])
         paths, man = encode_file(
             Path(args.src), Path(args.out_dir),
-            page_size=args.page_size, redundancy=args.red,
             compress_images=not args.no_img_compress,
-            img_target_bytes=args.img_target, vid_target_bytes=args.vid_target,
-            profile=args.profile,
-            progress_cb=lambda d, t: print(f"  page {d}/{t}", end="\r", flush=True),
+            img_target_bytes=args.img_target,
+            vid_target_bytes=args.vid_target,
+            cell_px=args.cell_px,
+            mode=args.mode,
+            ecc=args.ecc,
+            progress_cb=lambda a, b: print(f"  page {a}/{b}", end="\r", flush=True),
         )
         print()
         print(json.dumps(man, indent=2))
@@ -2614,10 +2318,10 @@ def main():
         ap.add_argument("inputs", nargs="+")
         ap.add_argument("-o", "--out", default=None)
         args = ap.parse_args(sys.argv[2:])
-        name, raw, st = decode_inputs(args.inputs)
-        out_fp = Path(args.out or ("decoded_" + name))
-        out_fp.write_bytes(raw)
-        print(f"Decoded -> {out_fp} ({len(raw)} bytes, sha256={st['sha256'][:16]}…, {st['elapsed_s']}s)")
+        name, data, st = decode_inputs(args.inputs)
+        out = Path(args.out or ("decoded_" + name))
+        out.write_bytes(data if isinstance(data, bytes) else data.read_bytes())
+        print(f"Decoded -> {out} ({len(data)} bytes, sha256={st['sha256'][:16]}…, {st['elapsed_s']}s)")
     else:
         print(f"Unknown command: {cmd}\n")
         print(__doc__)

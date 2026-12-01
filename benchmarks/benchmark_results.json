@@ -1,170 +1,189 @@
 {
-  "symbol_recognition": {
-    "clean": {
-      "correct": 16,
-      "total": 16,
-      "accuracy": 1.0,
-      "mean_confidence": 0.231
+  "format": "SIGIL-4.0 (SIGIL-NEXUS)",
+  "version": "4.0.0",
+  "roundtrip": {
+    "url_29b": {
+      "chroma4": {
+        "bytes": 29,
+        "exact": true,
+        "grid": "24x24",
+        "px": "360x360",
+        "bits_per_module": 2,
+        "encode_s": 0.024,
+        "decode_s": 0.04
+      },
+      "chroma8": {
+        "bytes": 29,
+        "exact": true,
+        "grid": "22x22",
+        "px": "336x336",
+        "bits_per_module": 3,
+        "encode_s": 0.017,
+        "decode_s": 0.034
+      },
+      "mono": {
+        "bytes": 29,
+        "exact": true,
+        "grid": "30x30",
+        "px": "288x288",
+        "bits_per_module": 1,
+        "encode_s": 0.012,
+        "decode_s": 0.04
+      }
     },
-    "blur_0.8": {
-      "correct": 16,
-      "total": 16,
-      "accuracy": 1.0,
-      "mean_confidence": 0.198
+    "binary_2kb": {
+      "chroma4": {
+        "bytes": 2000,
+        "exact": true,
+        "grid": "110x110",
+        "px": "696x696",
+        "bits_per_module": 2,
+        "encode_s": 0.169,
+        "decode_s": 0.203
+      },
+      "chroma8": {
+        "bytes": 2000,
+        "exact": true,
+        "grid": "92x92",
+        "px": "784x784",
+        "bits_per_module": 3,
+        "encode_s": 0.122,
+        "decode_s": 0.186
+      },
+      "mono": {
+        "bytes": 2000,
+        "exact": true,
+        "grid": "152x152",
+        "px": "948x948",
+        "bits_per_module": 1,
+        "encode_s": 0.266,
+        "decode_s": 0.217
+      }
     },
-    "blur_1.4_contrast": {
-      "correct": 13,
-      "total": 16,
-      "accuracy": 0.8125,
-      "mean_confidence": 0.147
+    "text_3kb": {
+      "chroma4": {
+        "bytes": 3000,
+        "exact": true,
+        "grid": "28x28",
+        "px": "408x408",
+        "bits_per_module": 2,
+        "encode_s": 0.023,
+        "decode_s": 0.048
+      },
+      "chroma8": {
+        "bytes": 3000,
+        "exact": true,
+        "grid": "24x24",
+        "px": "360x360",
+        "bits_per_module": 3,
+        "encode_s": 0.017,
+        "decode_s": 0.038
+      },
+      "mono": {
+        "bytes": 3000,
+        "exact": true,
+        "grid": "36x36",
+        "px": "336x336",
+        "bits_per_module": 1,
+        "encode_s": 0.015,
+        "decode_s": 0.038
+      }
     },
-    "photocopy": {
-      "correct": 15,
-      "total": 16,
-      "accuracy": 0.9375,
-      "mean_confidence": 0.182
+    "json_1kb": {
+      "chroma4": {
+        "bytes": 513,
+        "exact": true,
+        "grid": "40x40",
+        "px": "368x368",
+        "bits_per_module": 2,
+        "encode_s": 0.029,
+        "decode_s": 0.049
+      },
+      "chroma8": {
+        "bytes": 513,
+        "exact": true,
+        "grid": "36x36",
+        "px": "336x336",
+        "bits_per_module": 3,
+        "encode_s": 0.02,
+        "decode_s": 0.043
+      },
+      "mono": {
+        "bytes": 513,
+        "exact": true,
+        "grid": "54x54",
+        "px": "360x360",
+        "bits_per_module": 1,
+        "encode_s": 0.024,
+        "decode_s": 0.067
+      }
     }
   },
-  "profiles": {
-    "COMPACT": {
-      "glyph_px": 18,
-      "dpi": 203,
-      "min_print_mm": 2.3,
-      "redundancy_pct": 0.25,
-      "header_copies": 3,
+  "camera_and_distortion": {
+    "chroma4": {
+      "grid": "96x96",
+      "px": "612x612",
+      "rot137_065x_jpeg75_exact": true,
+      "rot137_decode_s": 0.13,
+      "perspective_jpeg78_exact": true,
+      "perspective_decode_s": 0.156
+    },
+    "chroma8": {
       "grid": "80x80",
-      "page_px": "1512x1512",
-      "encode_s": 0.086,
-      "decode_s": 0.732,
-      "roundtrip_ok": true,
-      "measured_capacity_bytes": 2029,
-      "distortions": {
-        "COMPACT/digital": {
-          "decoded": true,
-          "seconds": 0.755
-        },
-        "COMPACT/print_203dpi_minfilter": {
-          "decoded": false,
-          "seconds": 34.148
-        },
-        "COMPACT/jpeg_q70": {
-          "decoded": true,
-          "seconds": 0.873
-        },
-        "COMPACT/downscale_1200": {
-          "decoded": true,
-          "seconds": 0.692
-        },
-        "COMPACT/rotated_8deg": {
-          "decoded": false,
-          "seconds": 35.142
-        },
-        "COMPACT/blur_then_jpeg": {
-          "decoded": true,
-          "seconds": 0.983
-        },
-        "COMPACT/corner_occlusion": {
-          "decoded": true,
-          "seconds": 0.781
-        },
-        "COMPACT/scratch": {
-          "decoded": true,
-          "seconds": 0.769
-        }
+      "px": "688x688",
+      "rot137_065x_jpeg75_exact": true,
+      "rot137_decode_s": 0.164,
+      "perspective_jpeg78_exact": true,
+      "perspective_decode_s": 0.17
+    },
+    "mono": {
+      "grid": "134x134",
+      "px": "840x840",
+      "rot137_065x_jpeg75_exact": true,
+      "rot137_decode_s": 0.192,
+      "perspective_jpeg78_exact": true,
+      "perspective_decode_s": 0.2,
+      "thermal_bleed_exact": true,
+      "thermal_decode_s": 0.207
+    }
+  },
+  "damage_recovery": {
+    "balanced": {
+      "grid": "100x100",
+      "px": "636x636",
+      "redundancy_pct": 35,
+      "damage_recovery_pct": 26.1,
+      "erased_20pct": {
+        "exact": true,
+        "clean_blocks": "0/10",
+        "decode_s": 0.205
       }
     },
-    "STANDARD": {
-      "glyph_px": 27,
-      "dpi": 203,
-      "min_print_mm": 3.4,
-      "redundancy_pct": 0.35,
-      "header_copies": 5,
-      "grid": "80x80",
-      "page_px": "2322x2322",
-      "encode_s": 0.137,
-      "decode_s": 0.465,
-      "roundtrip_ok": true,
-      "measured_capacity_bytes": 2029,
-      "distortions": {
-        "STANDARD/digital": {
-          "decoded": true,
-          "seconds": 0.532
-        },
-        "STANDARD/print_203dpi_minfilter": {
-          "decoded": false,
-          "seconds": 37.203
-        },
-        "STANDARD/jpeg_q70": {
-          "decoded": true,
-          "seconds": 0.757
-        },
-        "STANDARD/downscale_1200": {
-          "decoded": true,
-          "seconds": 0.47
-        },
-        "STANDARD/rotated_8deg": {
-          "decoded": false,
-          "seconds": 39.144
-        },
-        "STANDARD/blur_then_jpeg": {
-          "decoded": true,
-          "seconds": 1.041
-        },
-        "STANDARD/corner_occlusion": {
-          "decoded": true,
-          "seconds": 0.56
-        },
-        "STANDARD/scratch": {
-          "decoded": true,
-          "seconds": 0.56
-        }
+    "strong": {
+      "grid": "108x108",
+      "px": "684x684",
+      "redundancy_pct": 60,
+      "damage_recovery_pct": 37.7,
+      "erased_32pct": {
+        "exact": true,
+        "clean_blocks": "0/11",
+        "decode_s": 0.254
       }
     },
-    "HIGH_RELIABILITY": {
-      "glyph_px": 45,
-      "dpi": 203,
-      "min_print_mm": 5.6,
-      "redundancy_pct": 0.55,
-      "header_copies": 6,
-      "grid": "88x88",
-      "page_px": "4320x4320",
-      "encode_s": 0.362,
-      "decode_s": 2.314,
-      "roundtrip_ok": true,
-      "measured_capacity_bytes": 2029,
-      "distortions": {
-        "HIGH_RELIABILITY/digital": {
-          "decoded": true,
-          "seconds": 2.409
-        },
-        "HIGH_RELIABILITY/print_203dpi_minfilter": {
-          "decoded": true,
-          "seconds": 3.753
-        },
-        "HIGH_RELIABILITY/jpeg_q70": {
-          "decoded": true,
-          "seconds": 3.107
-        },
-        "HIGH_RELIABILITY/downscale_1200": {
-          "decoded": true,
-          "seconds": 1.338
-        },
-        "HIGH_RELIABILITY/rotated_8deg": {
-          "decoded": false,
-          "seconds": 43.297
-        },
-        "HIGH_RELIABILITY/blur_then_jpeg": {
-          "decoded": true,
-          "seconds": 3.777
-        },
-        "HIGH_RELIABILITY/corner_occlusion": {
-          "decoded": true,
-          "seconds": 2.428
-        },
-        "HIGH_RELIABILITY/scratch": {
-          "decoded": true,
-          "seconds": 2.543
-        }
+    "armored": {
+      "grid": "120x120",
+      "px": "756x756",
+      "redundancy_pct": 100,
+      "damage_recovery_pct": 50.0,
+      "erased_40pct": {
+        "exact": true,
+        "clean_blocks": "0/14",
+        "decode_s": 0.366
+      },
+      "erased_45pct": {
+        "exact": true,
+        "clean_blocks": "0/14",
+        "decode_s": 0.326
       }
     }
   }

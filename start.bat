@@ -57,9 +57,9 @@ if defined LANIP (
 echo.
 echo   Mobile tips:
 echo     - "Take Camera Photo" works over plain HTTP.
-echo     - "Live Camera Scan" needs HTTPS or localhost; if it fails,
-echo       use the camera-photo button instead.
-echo     - If the page does not open, allow Python in Windows Firewall.
+echo     - "Live Camera Scan" opens a square viewfinder popup; keep all
+echo       corner bullseyes inside the square and press "Capture & Scan".
+echo     - If the camera is denied or missing, use "Take Camera Photo".
 echo     - Print or display the code at 100%% size, never "fit to A4".
 echo.
 echo   Press Ctrl+C in this window to stop the server.

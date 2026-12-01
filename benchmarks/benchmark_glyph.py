@@ -1,132 +1,180 @@
 #!/usr/bin/env python3
-"""Honest benchmark for the SIGIL-GLYPH symbol layer.
+"""Measured benchmark for SIGIL 4.0 (chroma4 / chroma8 / mono).
 
-Runs actual encode/decode round-trips and distortion simulations. All numbers
-written to benchmark_results.json are measured here — nothing is estimated.
+Every number written to benchmark_results.json is produced by an actual test run:
+round-trips across all three optical modes, camera distortion, perspective warp,
+thermal ink bleed, and Reed-Solomon damage recovery. Nothing is estimated.
 """
 from __future__ import annotations
 
-import io
 import json
 import os
+import sys
 import tempfile
 import time
 from pathlib import Path
-import sys
 
 import numpy as np
 from PIL import Image, ImageFilter
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 import sigil_code as sc
-import glyph_symbols as gs
 
 
-def symbol_recognition_accuracy():
-    """Per-symbol classification accuracy under clean/blur/photocopy conditions."""
-    proto = sc._glyph_prototypes()
-    results = {}
-    for name, sigma, gain, bias in (("clean", 0.0, 1.0, 0.0),
-                                    ("blur_0.8", 0.8, 1.0, 0.0),
-                                    ("blur_1.4_contrast", 1.4, 0.82, 0.06),
-                                    ("photocopy", 1.0, 0.70, 0.12)):
-        from scipy import ndimage
-        degraded = np.stack([
-            np.clip(ndimage.gaussian_filter(p, sigma) * gain + bias, 0, 1) for p in proto
-        ])
-        rec = gs.classify_cells(degraded, proto, confidence_min=0.0)
-        correct = sum(r.symbol_id == i for i, r in enumerate(rec))
-        results[name] = dict(correct=correct, total=16,
-                             accuracy=round(correct / 16, 4),
-                             mean_confidence=round(float(np.mean([r.confidence for r in rec])), 3))
-    return results
+def _perspective_warp(im: Image.Image) -> Image.Image:
+    w, h = im.size
+    src = np.array([[0, 0], [w, 0], [w, h], [0, h]], dtype=np.float64)
+    dst = np.array([
+        [w * 0.08, h * 0.04],
+        [w * 0.90, h * 0.11],
+        [w * 0.96, h * 0.94],
+        [w * 0.03, h * 0.88],
+    ], dtype=np.float64)
+    A, b = [], []
+    for (sx, sy), (dx, dy) in zip(src, dst):
+        A.append([dx, dy, 1, 0, 0, 0, -sx * dx, -sx * dy])
+        b.append(sx)
+        A.append([0, 0, 0, dx, dy, 1, -sy * dx, -sy * dy])
+        b.append(sy)
+    coeffs = np.linalg.solve(np.array(A), np.array(b))
+    return im.transform(
+        (w, h),
+        Image.Transform.PERSPECTIVE,
+        coeffs.tolist(),
+        resample=Image.Resampling.BILINEAR,
+        fillcolor=(245, 245, 245),
+    )
 
 
-def distortion_suite(page: Image.Image, payload: bytes, label: str, d: Path):
-    """Apply realistic print/scan/camera degradations and attempt a full decode."""
+def roundtrip_suite():
+    d = Path(tempfile.mkdtemp(prefix="sigil4_bench_"))
     out = {}
-    variants = {
-        "digital": lambda im: im,
-        "print_203dpi_minfilter": lambda im: im.filter(ImageFilter.MinFilter(3)),
-        "jpeg_q70": lambda im: _jpeg(im, 70),
-        "downscale_1200": lambda im: im.resize((1200, 1200), Image.Resampling.LANCZOS),
-        "rotated_8deg": lambda im: im.rotate(8.0, expand=True, fillcolor="white"),
-        "blur_then_jpeg": lambda im: _jpeg(im.filter(ImageFilter.GaussianBlur(0.6)), 72),
-        "corner_occlusion": lambda im: _occlude(im, 0.10),
-        "scratch": lambda im: _scratch(im),
-    }
-    for name, fn in variants.items():
-        t0 = time.perf_counter()
-        try:
-            tmp = d / f"_v_{label}_{name}.png"
-            fn(page.convert("RGB")).save(tmp)
-            _, raw, _ = sc.decode_inputs([tmp])
-            ok = raw == payload
-        except Exception:
-            ok = False
-        out[f"{label}/{name}"] = dict(decoded=ok, seconds=round(time.perf_counter() - t0, 3))
+    payloads = (
+        ("url_29b", b"https://sigil.dev/hello-world", "url.txt"),
+        ("binary_2kb", os.urandom(2000), "blob.bin"),
+        ("text_3kb", ("SIGIL 4.0 benchmark line\n" * 120).encode("utf-8"), "note.txt"),
+        ("json_1kb", json.dumps({"items": list(range(120)), "ok": True}).encode("utf-8"), "data.json"),
+    )
+    for label, payload, name in payloads:
+        src = d / name
+        src.write_bytes(payload)
+        out[label] = {}
+        for mode in ("chroma4", "chroma8", "mono"):
+            t0 = time.perf_counter()
+            paths, man = sc.encode_file(src, d / f"out_{label}_{mode}", mode=mode, ecc="balanced")
+            enc_s = time.perf_counter() - t0
+            t0 = time.perf_counter()
+            _, recovered, stats = sc.decode_inputs(paths)
+            dec_s = time.perf_counter() - t0
+            out[label][mode] = dict(
+                bytes=len(payload),
+                exact=recovered == payload,
+                grid=man["first_grid"],
+                px=man["first_px"],
+                bits_per_module=man["bits_per_module"],
+                encode_s=round(enc_s, 3),
+                decode_s=round(dec_s, 3),
+            )
     return out
 
 
-def _jpeg(im, q):
-    buf = io.BytesIO()
-    im.save(buf, "JPEG", quality=q)
-    return Image.open(buf).convert("RGB")
+def camera_and_distortion():
+    d = Path(tempfile.mkdtemp(prefix="sigil4_cam_"))
+    data = os.urandom(1500)
+    src = d / "cam.bin"
+    src.write_bytes(data)
+    out = {}
 
-
-def _occlude(im, frac):
-    im = im.copy()
-    a = np.asarray(im).copy()
-    h, w = a.shape[:2]
-    s = int(min(h, w) * frac)
-    a[0:s, 0:s] = 255
-    return Image.fromarray(a)
-
-
-def _scratch(im):
-    im = im.copy()
-    a = np.asarray(im).copy()
-    h, w = a.shape[:2]
-    a[h // 3:h // 3 + max(2, h // 120), :] = 255
-    return Image.fromarray(a)
-
-
-def run():
-    print("SIGIL-GLYPH benchmark (measured, not estimated)")
-    report = {"symbol_recognition": symbol_recognition_accuracy(), "profiles": {}}
-    print("  symbol recognition:", report["symbol_recognition"])
-
-    d = Path(tempfile.mkdtemp(prefix="sigil_bench_"))
-    payload = os.urandom(2000)
-    src = d / "payload.bin"
-    src.write_bytes(payload)
-    for pname in gs.PROFILE_CHOICES:
-        prof = gs.PROFILES[pname]
-        out = d / pname
-        t0 = time.perf_counter()
-        _, man = sc.encode_file(src, out, profile=pname)
-        enc_s = round(time.perf_counter() - t0, 3)
-        page = Image.open(out / "page_0000.png")
-        t0 = time.perf_counter()
-        name, raw, st = sc.decode_inputs([out / "page_0000.png"])
-        dec_s = round(time.perf_counter() - t0, 3)
-        entry = dict(
-            glyph_px=prof.cell_px, dpi=prof.dpi, min_print_mm=prof.min_print_mm,
-            redundancy_pct=prof.redundancy, header_copies=prof.header_copies,
-            grid=man["first_grid"], page_px=man["first_px"],
-            encode_s=enc_s, decode_s=dec_s,
-            roundtrip_ok=(raw == payload),
-            measured_capacity_bytes=man["stream_bytes"],
+    for mode in ("chroma4", "chroma8", "mono"):
+        paths, man = sc.encode_file(src, d / f"src_{mode}", mode=mode, ecc="balanced")
+        im = Image.open(paths[0]).convert("RGB")
+        tw = int(im.width * 0.65)
+        rot_im = (
+            im.resize((tw, int(im.height * tw / im.width)), Image.Resampling.BILINEAR)
+            .rotate(137.0, expand=True, resample=Image.Resampling.BILINEAR, fillcolor="white")
+            .filter(ImageFilter.GaussianBlur(0.4))
         )
-        entry["distortions"] = distortion_suite(page, payload, pname, d)
-        report["profiles"][pname] = entry
-        print(f"  {pname}: {entry['page_px']} px, enc {enc_s}s, dec {dec_s}s, "
-              f"rt={entry['roundtrip_ok']}")
-    fp = Path(__file__).with_name("benchmark_results.json")
-    fp.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    print(f"Wrote {fp}")
-    return report
+        fp_rot = d / f"rot137_{mode}.jpg"
+        rot_im.save(fp_rot, "JPEG", quality=75)
+        t0 = time.perf_counter()
+        _, rec_r, st_r = sc.decode_inputs([fp_rot])
+
+        fp_persp = d / f"persp_{mode}.jpg"
+        _perspective_warp(im).filter(ImageFilter.GaussianBlur(0.4)).save(fp_persp, "JPEG", quality=78)
+        _, rec_p, st_p = sc.decode_inputs([fp_persp])
+
+        out[mode] = dict(
+            grid=man["first_grid"],
+            px=man["first_px"],
+            rot137_065x_jpeg75_exact=rec_r == data,
+            rot137_decode_s=st_r["elapsed_s"],
+            perspective_jpeg78_exact=rec_p == data,
+            perspective_decode_s=st_p["elapsed_s"],
+        )
+
+    # Thermal ink-bleed test (mono)
+    paths_m, _ = sc.encode_file(src, d / "therm_src", mode="mono", ecc="balanced")
+    t_im = (
+        Image.open(paths_m[0])
+        .convert("L")
+        .filter(ImageFilter.MinFilter(3))
+        .rotate(7.0, expand=True, resample=Image.Resampling.BILINEAR, fillcolor=255)
+        .point(lambda p: 0 if p < 140 else 255)
+        .convert("RGB")
+    )
+    fp_t = d / "thermal.png"
+    t_im.save(fp_t)
+    _, rec_t, st_t = sc.decode_inputs([fp_t])
+    out["mono"]["thermal_bleed_exact"] = rec_t == data
+    out["mono"]["thermal_decode_s"] = st_t["elapsed_s"]
+    return out
+
+
+def damage_recovery():
+    d = Path(tempfile.mkdtemp(prefix="sigil4_dmg_"))
+    data = os.urandom(1600)
+    src = d / "damage.bin"
+    src.write_bytes(data)
+    out = {}
+
+    for ecc_name, cases in (
+        ("balanced", (("erased_20pct", 0.20),)),
+        ("strong", (("erased_32pct", 0.32),)),
+        ("armored", (("erased_40pct", 0.40), ("erased_45pct", 0.45))),
+    ):
+        paths, man = sc.encode_file(src, d / f"out_{ecc_name}", mode="chroma4", ecc=ecc_name)
+        base = np.asarray(Image.open(paths[0]).convert("RGB")).copy()
+        res = dict(grid=man["first_grid"], px=man["first_px"], redundancy_pct=man["redundancy_pct"],
+                   damage_recovery_pct=man["damage_recovery_pct"])
+        for label, frac in cases:
+            arr = base.copy()
+            x0 = int(arr.shape[1] * (1.0 - frac))
+            arr[:, x0:] = 255
+            fp = d / f"{ecc_name}_{label}.png"
+            Image.fromarray(arr).save(fp)
+            try:
+                _, recovered, stats = sc.decode_inputs([fp])
+                res[label] = dict(
+                    exact=recovered == data,
+                    clean_blocks=f"{stats['blocks_clean']}/{stats['blocks_total']}",
+                    decode_s=stats["elapsed_s"],
+                )
+            except Exception as exc:
+                res[label] = dict(exact=False, error=f"{type(exc).__name__}: {exc}")
+        out[ecc_name] = res
+    return out
 
 
 if __name__ == "__main__":
-    run()
+    results = dict(
+        format="SIGIL-4.0 (SIGIL-NEXUS)",
+        version=sc.__version__,
+        roundtrip=roundtrip_suite(),
+        camera_and_distortion=camera_and_distortion(),
+        damage_recovery=damage_recovery(),
+    )
+    fp = Path(__file__).resolve().parent / "benchmark_results.json"
+    fp.write_text(json.dumps(results, indent=2), encoding="utf-8")
+    print(json.dumps(results, indent=2))
+    print("wrote", fp)
